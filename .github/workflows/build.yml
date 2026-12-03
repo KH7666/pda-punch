@@ -1,0 +1,69 @@
+name: Build APK
+
+# Actions -> Build APK -> Run workflow -> version
+# APK: https://github.com/KH7666/pda-punch/releases/latest/download/pda-punch.apk
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, e.g. 1.0.0 (must be higher than the last one)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: github-upload
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version and built-in UI
+        run: |
+          echo "${{ inputs.version }}" | grep -Eq '^[0-9]+(\.[0-9]+){1,3}$' || { echo "::error::bad version: ${{ inputs.version }}"; exit 1; }
+          head -c 40 app/src/main/assets/pda.html | grep -Eq '^<!-- pda-ui [0-9]+(\.[0-9]+){0,3} -->' || { echo "::error::pda.html first line is not a version comment"; exit 1; }
+
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secrets KEYSTORE_B64 / KEYSTORE_PASSWORD are not set (Settings -> Secrets and variables -> Actions)."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/pda.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/pda.jks" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: gradle --no-daemon :app:assembleRelease -PverName=${{ inputs.version }} -PverCode=${{ github.run_number }}
+
+      - name: Collect
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/pda-punch.apk"
+          sha256sum "$GITHUB_WORKSPACE/pda-punch.apk"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: PDA punch ${{ inputs.version }}
+          body: |
+            PDA download (always the latest):
+            https://github.com/${{ github.repository }}/releases/latest/download/pda-punch.apk
+          files: pda-punch.apk
+          make_latest: true

@@ -1,0 +1,407 @@
+<!-- pda-ui 1.0.0 -->
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>跑店打卡</title>
+<!--
+  PDA 跑店打卡的畫面。APK 裡有一份（內建），「在職員工資料表」的 Apps Script 裡也有一份（雲端，檔名 pda）。
+  雲端那份的版本比較新時，PDA 會自動改用雲端版，不用重裝 APK。第一行的版本號就是用來比較的，下面 UI_VERSION 要寫成一樣。
+  金鑰和 Web App 網址只在 APK 的原生程式裡，這個畫面拿不到；所有連線都透過 PdaHost.api()。
+-->
+<style>
+  :root { --or:#ee4d2d; --or-d:#c93a1e; --or-l:#fff1ec; --ink:#1f1f1f; --mut:#77706c; --line:#e9e2dd; --bg:#faf7f5; --ok:#15803d; --amb:#a35a00; --amb-l:#fff4dd; --red:#c81e1e; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { height:100%; margin:0; }
+  body { font-family:"Noto Sans TC","Noto Sans CJK TC",Roboto,sans-serif; color:var(--ink); background:var(--bg); font-size:17px; line-height:1.45; overflow:hidden; user-select:none; -webkit-user-select:none; }
+  button { font:inherit; color:inherit; border:0; background:none; padding:0; margin:0; }
+  #app { height:100%; display:flex; flex-direction:column; }
+
+  .bar { background:var(--or); color:#fff; padding:14px 18px 12px; display:flex; align-items:baseline; justify-content:space-between; flex:none; }
+  .bar .st { font-size:22px; font-weight:700; letter-spacing:.02em; }
+  .bar .ck { font-size:20px; font-variant-numeric:tabular-nums; opacity:.95; }
+  .main { flex:1; min-height:0; display:flex; flex-direction:column; padding:14px 16px 16px; overflow:auto; }
+  .foot { flex:none; text-align:center; color:var(--mut); font-size:12px; padding:0 12px 8px; }
+  .note { border-radius:10px; padding:9px 12px; font-size:15px; margin-bottom:10px; background:var(--amb-l); color:var(--amb); }
+  .note.red { background:#fde8e8; color:var(--red); }
+
+  /* 九宮格 */
+  .disp { background:#fff; border:2px solid var(--line); border-radius:14px; padding:8px 16px; display:flex; align-items:baseline; gap:6px; height:76px; line-height:56px; }
+  .disp.on { border-color:var(--or); }
+  .disp .pre { color:var(--mut); font-size:24px; font-weight:600; }
+  .disp .num { font-size:40px; font-weight:700; letter-spacing:.06em; font-variant-numeric:tabular-nums; }
+  .disp .who { margin-left:auto; font-size:20px; font-weight:700; color:var(--or-d); }
+  .hits { min-height:54px; margin:8px 0 6px; display:flex; flex-wrap:wrap; gap:8px; align-content:flex-start; }
+  .hit { background:#fff; border:1.5px solid var(--line); border-radius:999px; padding:9px 14px; font-size:17px; }
+  .hit b { font-weight:700; } .hit span { color:var(--mut); font-size:14px; margin-left:6px; }
+  .hint { color:var(--mut); font-size:15px; padding:10px 2px; }
+  .pad { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; flex:1; min-height:300px; max-height:440px; }
+  .key { background:#fff; border:1.5px solid var(--line); border-radius:14px; font-size:32px; font-weight:600; display:flex; align-items:center; justify-content:center; }
+  .key:active { background:var(--or-l); border-color:var(--or); }
+  .key.sub { font-size:18px; color:var(--mut); font-weight:500; }
+  .go { margin-top:12px; height:66px; border-radius:14px; background:var(--or); color:#fff; font-size:23px; font-weight:700; width:100%; flex:none; }
+  .go:active { background:var(--or-d); }
+  .go[disabled] { background:#e3d9d4; color:#fff; }
+  .link { color:var(--mut); font-size:15px; text-decoration:underline; padding:12px; align-self:center; flex:none; }
+
+  /* 到店／離店 */
+  .who2 { font-size:30px; font-weight:800; line-height:1.2; }
+  .who2 small { display:block; font-size:16px; font-weight:500; color:var(--mut); margin-top:2px; }
+  .now { margin:14px 0 6px; padding:12px 14px; border-left:5px solid var(--line); background:#fff; border-radius:0 10px 10px 0; font-size:17px; }
+  .now.in { border-left-color:var(--ok); }
+  .acts { display:flex; flex-direction:column; gap:14px; margin-top:14px; flex:1; }
+  .act { flex:1; min-height:120px; max-height:200px; border-radius:18px; font-size:40px; font-weight:800; letter-spacing:.12em; display:flex; flex-direction:column; align-items:center; justify-content:center; border:3px solid var(--line); background:#fff; color:var(--mut); }
+  .act small { font-size:15px; font-weight:500; letter-spacing:0; margin-top:4px; }
+  .act.pick.in { background:var(--or); border-color:var(--or); color:#fff; }
+  .act.pick.out { background:var(--ink); border-color:var(--ink); color:#fff; }
+  .act:active { transform:scale(.985); }
+
+  /* 結果：今天的路線 */
+  .head { text-align:center; padding:6px 0 12px; }
+  .head .big { font-size:34px; font-weight:800; }
+  .head .big i { font-style:normal; color:var(--or); }
+  .head .big.out i { color:var(--ink); }
+  .head .sub { color:var(--mut); font-size:17px; }
+  .route { background:#fff; border-radius:14px; padding:14px 14px 6px 12px; border:1.5px solid var(--line); }
+  .leg { display:grid; grid-template-columns:22px 1fr auto; column-gap:10px; align-items:start; position:relative; padding-bottom:12px; }
+  .leg .dot { width:14px; height:14px; border-radius:50%; background:var(--or); margin:5px 4px 0; }
+  .leg.live .dot { background:var(--ok); box-shadow:0 0 0 4px #d7f0e0; }
+  .leg.bad .dot { background:#fff; border:3px solid var(--red); }
+  .leg .nm { font-weight:700; font-size:18px; }
+  .leg .tm { color:var(--mut); font-size:15px; font-variant-numeric:tabular-nums; }
+  .leg .du { font-weight:700; font-size:17px; font-variant-numeric:tabular-nums; white-space:nowrap; padding-top:1px; }
+  .leg .du.live { color:var(--ok); } .leg .du.bad { color:var(--red); font-size:14px; }
+  .leg.mv .dot { width:0; height:26px; border-radius:0; background:none; border-left:3px dotted #cbbfb8; margin:0 0 0 9px; }
+  .leg.mv .nm { font-weight:500; font-size:15px; color:var(--mut); padding-top:2px; }
+  .leg.mv .du { font-weight:600; font-size:15px; color:var(--mut); }
+  .leg.mv.wait .nm, .leg.mv.wait .du { color:var(--amb); }
+  .sum { margin-top:14px; padding:0 4px; }
+  .sum .r { display:flex; align-items:baseline; justify-content:space-between; }
+  .sum .r span { color:var(--mut); font-size:17px; }
+  .sum .r b { font-size:32px; font-weight:800; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .sum .l { color:var(--mut); font-size:15px; line-height:1.6; text-align:right; }
+  .spacer { flex:1; min-height:10px; }
+
+  /* 設定、選門市 */
+  h1 { font-size:26px; margin:6px 0 8px; }
+  p { margin:0 0 12px; }
+  .inp { width:100%; font:inherit; font-size:18px; padding:14px; border:2px solid var(--line); border-radius:12px; background:#fff; user-select:text; -webkit-user-select:text; }
+  .inp:focus { outline:none; border-color:var(--or); }
+  .list { flex:1; overflow:auto; margin-top:10px; border:1.5px solid var(--line); border-radius:12px; background:#fff; min-height:120px; }
+  .row { display:block; width:100%; text-align:left; padding:15px 14px; border-bottom:1px solid var(--line); font-size:19px; }
+  .row:active { background:var(--or-l); }
+  .row small { color:var(--mut); font-size:14px; margin-left:8px; }
+  .busy { flex:1; display:flex; align-items:center; justify-content:center; color:var(--mut); font-size:20px; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+(function () {
+  'use strict';
+  var UI_VERSION = '1.0.0';
+  var HOST = window.PdaHost;
+  var $app = document.getElementById('app');
+  if (!HOST) { $app.innerHTML = '<div class="main"><h1>跑店打卡</h1><p>這個畫面要在 PDA 的「跑店打卡」App 裡開啟。</p></div>'; return; }
+
+  // ───── 跟原生程式溝通 ─────
+  var seq = 0, waiting = {};
+  window.__pdaCb = function (id, ok, text) {
+    var w = waiting[id]; if (!w) return; delete waiting[id]; clearTimeout(w.timer);
+    if (!ok) return w.reject(new Error(text || '連線失敗'));
+    var j = null; try { j = JSON.parse(text); } catch (e) {}
+    if (!j) return w.reject(new Error('伺服器回應看不懂'));
+    w.resolve(j);
+  };
+  function api(action, data) {
+    return new Promise(function (resolve, reject) {
+      var id = 'r' + (++seq);
+      var body = Object.assign({ action: action }, data || {});
+      waiting[id] = { resolve: resolve, reject: reject, timer: setTimeout(function () { delete waiting[id]; reject(new Error('連線逾時')); }, 30000) };
+      try { HOST.api(id, JSON.stringify(body)); } catch (e) { clearTimeout(waiting[id].timer); delete waiting[id]; reject(e); }
+    });
+  }
+  function hostInfo() { try { return JSON.parse(HOST.info()) || {}; } catch (e) { return {}; } }
+  function lsGet(k, d) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+
+  // ───── 狀態 ─────
+  var info = hostInfo();
+  var S = {
+    view: 'boot',        // boot | setup | store | pin | pad | act | busy | done
+    init: lsGet('pdaInit', null),
+    digits: '', person: null, day: null, dayErr: '', result: null, msg: '', filter: '', search: false,
+    queue: lsGet('pdaQueue', []), updateReady: false, idle: null, count: 0, countTimer: null, pinFor: ''
+  };
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var shortStore = function (n) { return String(n || '').replace(/\s*-\s*智取店$/, '') || String(n || ''); };
+  var hm = function (t) { return t ? String(t).slice(11, 16) : ''; };
+  var dur = function (min) { min = Math.max(0, Math.round(min || 0)); var h = Math.floor(min / 60), m = min % 60; return h ? h + ' 小時 ' + m + ' 分' : m + ' 分'; };
+  var pad2 = function (n) { return (n < 10 ? '0' : '') + n; };
+  function nowStr() { var d = new Date(); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
+  function people() { return (S.init && S.init.people) || []; }
+  function findPerson(no) { var p = people(); for (var i = 0; i < p.length; i++) if (p[i].no === no) return p[i]; return null; }
+  function meta() { return { dev: info.dev || '', app: info.app || '', ui: UI_VERSION + (info.ui === 'cloud' ? '雲' : '內') }; }
+
+  // ───── 畫面 ─────
+  function bar() {
+    var d = new Date();
+    return '<div class="bar" data-hold="store"><span class="st">' + esc(shortStore(info.store) || '跑店打卡') + '</span><span class="ck" id="ck">' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + '</span></div>';
+  }
+  function foot() {
+    var q = S.queue.length ? '有 ' + S.queue.length + ' 筆打卡等待補送｜' : '';
+    return '<div class="foot">' + q + 'App ' + esc(info.app || '?') + '　畫面 ' + UI_VERSION + (info.ui === 'cloud' ? '（雲端）' : '（內建）') + '</div>';
+  }
+
+  function render() {
+    clearTimeout(S.idle);
+    var h = '';
+    if (S.view === 'boot' || S.view === 'busy') {
+      h = bar() + '<div class="main"><div class="busy">' + esc(S.msg || '讀取中…') + '</div></div>';
+    } else if (S.view === 'setup') {
+      h = '<div class="bar"><span class="st">設定這台 PDA</span></div><div class="main">' +
+        (S.msg ? '<div class="note red">' + esc(S.msg) + '</div>' : '') +
+        '<p>請主管在試算表選單打開「PDA：顯示設定碼」，再用這台 PDA 側邊的掃描鍵對著畫面上的 QR 碼掃一次。</p>' +
+        '<input class="inp" id="code" placeholder="點這裡，然後掃描設定碼" autocomplete="off" autocapitalize="off" spellcheck="false">' +
+        '<button class="go" data-a="setup">確認</button>' +
+        '<p class="hint">掃不到的話，也可以把設定碼的文字貼進上面的框。</p></div>' + foot();
+    } else if (S.view === 'store') {
+      var list = ((S.init && S.init.stores) || []).filter(function (n) { return !S.filter || n.indexOf(S.filter) >= 0; });
+      h = '<div class="bar"><span class="st">這台 PDA 放在哪家店？</span></div><div class="main">' +
+        (S.msg ? '<div class="note red">' + esc(S.msg) + '</div>' : '') +
+        '<input class="inp" id="flt" placeholder="輸入店名篩選" value="' + esc(S.filter) + '">' +
+        '<div class="list">' + (list.length ? list.map(function (n) { return '<button class="row" data-a="pickStore" data-v="' + esc(n) + '">' + esc(n) + '</button>'; }).join('') : '<div class="hint" style="padding:16px">沒有符合的門市</div>') + '</div>' +
+        (info.store ? '<button class="link" data-a="home">取消</button>' : '') + '</div>' + foot();
+    } else if (S.view === 'pin') {
+      h = '<div class="bar"><span class="st">更換門市</span></div><div class="main">' +
+        (S.msg ? '<div class="note red">' + esc(S.msg) + '</div>' : '') +
+        '<p>更換這台 PDA 的門市需要密碼。</p><input class="inp" id="pin" type="password" inputmode="numeric" placeholder="密碼">' +
+        '<button class="go" data-a="pinOk">下一步</button><button class="link" data-a="home">取消</button></div>' + foot();
+    } else if (S.view === 'pad') {
+      var no = 'SPX' + S.digits, me = S.digits.length >= 3 ? findPerson(no) : null, hits = [];
+      if (S.search) {
+        var q = S.filter.trim();
+        if (q) hits = people().filter(function (p) { return p.name.indexOf(q) >= 0; }).slice(0, 8);
+      } else if (S.digits.length >= 2) {
+        hits = people().filter(function (p) { return p.no.indexOf(no) === 0; });
+        hits = hits.length > 6 ? [] : hits;
+      }
+      var keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'c', '0', 'b'];
+      h = bar() + '<div class="main">' +
+        (S.msg ? '<div class="note' + (S.msgRed ? ' red' : '') + '">' + esc(S.msg) + '</div>' : '') +
+        (S.search
+          ? '<input class="inp" id="flt" placeholder="輸入姓名" value="' + esc(S.filter) + '">'
+          : '<div class="disp' + (S.digits ? ' on' : '') + '"><span class="pre">SPX</span><span class="num">' + esc(S.digits) + '</span>' + (me ? '<span class="who">' + esc(me.name) + '</span>' : '') + '</div>') +
+        '<div class="hits">' + (hits.length
+          ? hits.map(function (p) { return '<button class="hit" data-a="pick" data-v="' + esc(p.no) + '"><b>' + esc(p.name) + '</b><span>' + esc(p.no) + '</span></button>'; }).join('')
+          : '<span class="hint">' + (S.search ? '輸入姓名的其中一個字' : (S.digits ? (S.digits.length >= 2 && !me ? '繼續按，或按完整組工號後按「下一步」' : '') : '按工號的數字（SPX 後面那幾碼）')) + '</span>') + '</div>' +
+        (S.search ? '<div class="spacer"></div>' :
+          '<div class="pad">' + keys.map(function (k) {
+            return k === 'c' ? '<button class="key sub" data-a="clr">清除</button>' : (k === 'b' ? '<button class="key sub" data-a="bs">← 退一格</button>' : '<button class="key" data-a="d" data-v="' + k + '">' + k + '</button>');
+          }).join('') + '</div><button class="go" data-a="next"' + (S.digits.length >= 3 ? '' : ' disabled') + '>下一步</button>') +
+        '<button class="link" data-a="toggleSearch">' + (S.search ? '回到工號輸入' : '忘記工號？用姓名查') + '</button></div>' + foot();
+    } else if (S.view === 'act') {
+      var p = S.person, d = S.day, here = info.store;
+      var sug = d && d.open && d.open.store === here ? 'out' : 'in';   // 人在這家店 → 預選離店；其他情況（還沒打卡、已離店、人還掛在別家店）→ 預選到店
+      var nowLine = '<div class="now">正在查今天的紀錄…</div>';
+      if (S.dayErr) nowLine = '<div class="note">連不上伺服器，看不到今天的紀錄。還是可以打卡，會先暫存，連線後自動補送。</div>';
+      else if (d) {
+        if (d.open) nowLine = '<div class="now in">目前在 <b>' + esc(shortStore(d.open.store)) + '</b>（' + hm(d.open['in']) + ' 到店）</div>';
+        else if (d.count) nowLine = '<div class="now">今天已打 ' + d.count + ' 次卡，目前不在任何一家店</div>';
+        else nowLine = '<div class="now">今天還沒有打卡紀錄</div>';
+      }
+      var warn = '';
+      if (d && d.open && d.open.store !== here) warn = '<div class="note">' + esc(shortStore(d.open.store)) + ' 還沒有打離店。在這裡按「到店」的話，那一段不會計入，系統會通知主管。</div>';
+      h = bar() + '<div class="main"><div class="who2">' + esc(p.name || '（名冊沒有這個工號）') + '<small>' + esc(p.no) + (p.name ? '' : '　新進夥伴還沒進名冊也可以打卡') + '</small></div>' +
+        nowLine + warn +
+        '<div class="acts">' +
+        '<button class="act in' + (sug !== 'out' ? ' pick' : '') + '" data-a="punch" data-v="in">到店<small>我剛到 ' + esc(shortStore(here)) + '</small></button>' +
+        '<button class="act out' + (sug === 'out' ? ' pick' : '') + '" data-a="punch" data-v="out">離店<small>我要離開 ' + esc(shortStore(here)) + '</small></button>' +
+        '</div><button class="link" data-a="home">不是我，返回</button></div>' + foot();
+      S.idle = setTimeout(goHome, 40000);
+    } else if (S.view === 'done') {
+      var r = S.result, day = r.day, actName = r.act === 'out' ? '離店' : '到店';
+      var head = '<div class="head"><div class="big' + (r.act === 'out' ? ' out' : '') + '"><i>' + actName + '</i> ' + hm(r.punchTime) + '</div><div class="sub">' + esc(r.name || r.no) + '　' + esc(shortStore(r.store)) + '</div></div>';
+      var body = '';
+      if (r.queued) body = '<div class="note">現在連不上伺服器，這筆打卡已經暫存在 PDA 裡，連上網路後會自動補送，不用重打。</div>';
+      else {
+        if (r.dup) body += '<div class="note">剛剛已經打過「' + actName + '」了，這次沒有重複記錄。</div>';
+        body += '<div class="route">' + day.items.map(function (it) {
+          if (it.kind === 'move') {
+            var wait = it.state === 'pending', no2 = it.state === 'no';
+            return '<div class="leg mv' + (wait || no2 ? ' wait' : '') + '"><span class="dot"></span><span class="nm">' + (wait ? '間隔 ' + dur(it.min) + '，等主管確認' : (no2 ? '間隔 ' + dur(it.min) + '，不計入' : esc(it.label))) + '</span><span class="du">' + (wait || no2 ? '未計入' : dur(it.min)) + '</span></div>';
+          }
+          var live = it.flag === '在店中', bad = it.flag && !live;
+          return '<div class="leg' + (live ? ' live' : (bad ? ' bad' : '')) + '"><span class="dot"></span><span><div class="nm">' + esc(shortStore(it.store)) + '</div><div class="tm">' + (hm(it['in']) || '？') + ' → ' + (live ? '在店中' : (hm(it.out) || '？')) + '</div></span>' +
+            '<span class="du' + (live ? ' live' : (bad ? ' bad' : '')) + '">' + (live ? '進行中' : (bad ? esc(it.flag) : dur(it.min))) + '</span></div>';
+        }).join('') + '</div>' +
+        '<div class="sum"><div class="r"><span>今日總計</span><b>' + dur(day.totalMin) + '</b></div>' +
+        '<div class="l">在店 ' + dur(day.stayMin) + '＋移動 ' + dur(day.moveMin) + (day.early && day.late ? '<br>早班 ' + dur(day.early) + '　晚班 ' + dur(day.late) : '') + '</div></div>';
+      }
+      h = bar() + '<div class="main">' + head + body + '<div class="spacer"></div><button class="go" data-a="home">完成（<span id="cnt">' + S.count + '</span>）</button></div>' + foot();
+    }
+    $app.innerHTML = h;
+    var f = document.getElementById('code') || document.getElementById('flt') || document.getElementById('pin');
+    if (f && (S.view !== 'store')) { try { f.focus(); if (f.id === 'flt') f.setSelectionRange(f.value.length, f.value.length); } catch (e) {} }
+  }
+
+  // ───── 動作 ─────
+  function goHome() {
+    clearInterval(S.countTimer);
+    S.digits = ''; S.person = null; S.day = null; S.dayErr = ''; S.result = null; S.msg = ''; S.msgRed = false; S.filter = ''; S.search = false;
+    if (S.updateReady) { try { HOST.reload(); return; } catch (e) {} }
+    if (!info.configured) S.view = 'setup'; else if (!info.store) S.view = 'store'; else S.view = 'pad';
+    render();
+  }
+
+  function loadInit(first) {
+    return api('pdaInit', Object.assign({ store: info.store || '' }, meta())).then(function (j) {
+      if (!j.ok) throw new Error(j.error || '讀取失敗');
+      S.init = j; lsSet('pdaInit', j);
+      if (j.uiVersion && j.uiVersion !== UI_VERSION) { try { HOST.checkUpdate(); } catch (e) {} }
+      flushQueue();
+      return j;
+    });
+  }
+
+  function choose(no) {
+    var p = findPerson(no) || { no: no, name: '' };
+    S.person = p; S.day = null; S.dayErr = ''; S.view = 'act'; render();
+    api('pdaDay', { no: no }).then(function (j) {
+      if (S.view !== 'act' || !S.person || S.person.no !== no) return;
+      if (!j.ok) throw new Error(j.error);
+      S.day = j.day; render();
+    }).catch(function () { if (S.view === 'act' && S.person && S.person.no === no) { S.dayErr = '1'; render(); } });
+  }
+
+  function showDone(r) {
+    S.result = r; S.view = 'done';
+    S.count = (S.init && S.init.settings && S.init.settings.successSeconds) || 15;
+    render();
+    clearInterval(S.countTimer);
+    S.countTimer = setInterval(function () {
+      S.count--; var c = document.getElementById('cnt'); if (c) c.textContent = S.count;
+      if (S.count <= 0) goHome();
+    }, 1000);
+  }
+
+  function punch(act) {
+    var p = S.person; if (!p) return;
+    var item = Object.assign({ cid: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), no: p.no, name: p.name || '', store: info.store, act: act, clientTime: nowStr() }, meta());
+    S.view = 'busy'; S.msg = '打卡中…'; render();
+    api('pdaPunch', item).then(function (j) {
+      S.msg = '';
+      if (!j.ok) { S.view = 'pad'; S.digits = ''; S.msg = '打卡沒有成功：' + (j.error || '未知原因'); S.msgRed = true; render(); return; }
+      showDone({ act: act, no: p.no, name: p.name, store: info.store, punchTime: j.punchTime, day: j.day, dup: j.dup });
+    }).catch(function () {
+      S.msg = '';
+      S.queue.push(item); lsSet('pdaQueue', S.queue);          // 連不上：先存在 PDA，之後自動補送（單號相同，伺服器不會重複記）
+      showDone({ act: act, no: p.no, name: p.name, store: info.store, punchTime: item.clientTime, queued: true });
+    });
+  }
+
+  var flushing = false;
+  function flushQueue() {
+    if (flushing || !S.queue.length) return;
+    flushing = true;
+    var item = S.queue[0];
+    api('pdaPunch', Object.assign({}, item, { late: true })).then(function (j) {
+      flushing = false;
+      if (j.ok || /格式|動作|門市/.test(String(j.error || ''))) {   // 成功，或這筆資料本身有問題（重送也沒用）→ 拿掉
+        S.queue = S.queue.filter(function (q) { return q.cid !== item.cid; }); lsSet('pdaQueue', S.queue);
+        if (S.view === 'pad') render();
+        setTimeout(flushQueue, 300);
+      }
+    }).catch(function () { flushing = false; });
+  }
+
+  function changeStore() {
+    if (S.view !== 'pad' || S.digits) return;
+    S.msg = '';
+    if (S.init && S.init.settings && S.init.settings.needPin) { S.view = 'pin'; render(); return; }
+    S.view = 'store'; S.filter = ''; render();
+  }
+
+  function onAction(a, v) {
+    if (a === 'd') { if (S.digits.length < 6) { S.digits += v; S.msg = ''; render(); } }
+    else if (a === 'bs') { S.digits = S.digits.slice(0, -1); render(); }
+    else if (a === 'clr') { S.digits = ''; S.msg = ''; render(); }
+    else if (a === 'next') { if (S.digits.length >= 3) choose('SPX' + S.digits); }
+    else if (a === 'pick') choose(v);
+    else if (a === 'toggleSearch') { S.search = !S.search; S.filter = ''; S.digits = ''; S.msg = ''; render(); }
+    else if (a === 'punch') punch(v);
+    else if (a === 'home') goHome();
+    else if (a === 'setup') {
+      var code = (document.getElementById('code') || {}).value || '';
+      var err = ''; try { err = HOST.configure(code.trim()); } catch (e) { err = '設定失敗'; }
+      if (err) { S.msg = err; render(); return; }
+      info = hostInfo(); S.view = 'busy'; S.msg = '確認設定碼…'; render();
+      loadInit().then(function () { S.msg = ''; info = hostInfo(); goHome(); })
+        .catch(function (e) { try { HOST.configure(''); } catch (x) {} info = hostInfo(); S.view = 'setup'; S.msg = '設定碼沒有通過：' + e.message + '。請確認網路，或請主管重新顯示設定碼。'; render(); });
+    }
+    else if (a === 'pickStore') { try { HOST.setStore(v); } catch (e) {} info = hostInfo(); loadInit().catch(function () {}); goHome(); }
+    else if (a === 'pinOk') {
+      var pin = (document.getElementById('pin') || {}).value || '';
+      S.view = 'busy'; S.msg = '核對密碼…'; render();
+      api('pdaPin', { pin: pin }).then(function (j) {
+        if (j.ok && j.match) { S.view = 'store'; S.filter = ''; S.msg = ''; } else { S.view = 'pin'; S.msg = '密碼不對'; }
+        render();
+      }).catch(function () { S.view = 'pin'; S.msg = '連不上伺服器，沒辦法核對密碼'; render(); });
+    }
+  }
+
+  // ───── 事件 ─────
+  var holdTimer = null;
+  $app.addEventListener('click', function (e) {
+    var t = e.target.closest('[data-a]'); if (!t || t.disabled) return;
+    onAction(t.getAttribute('data-a'), t.getAttribute('data-v'));
+  });
+  $app.addEventListener('touchstart', function (e) {
+    if (e.target.closest('[data-hold="store"]')) holdTimer = setTimeout(changeStore, 2500);
+  }, { passive: true });
+  ['touchend', 'touchmove', 'touchcancel'].forEach(function (n) { $app.addEventListener(n, function () { clearTimeout(holdTimer); }, { passive: true }); });
+  $app.addEventListener('input', function (e) {
+    if (e.target.id !== 'flt') return;
+    S.filter = e.target.value;
+    if (S.view === 'pad') {       // 只換符合的名單，不重畫輸入框（重畫會打斷中文輸入）
+      var q = S.filter.trim(), hits = q ? people().filter(function (p) { return p.name.indexOf(q) >= 0; }).slice(0, 8) : [];
+      document.querySelector('.hits').innerHTML = hits.length ? hits.map(function (p) { return '<button class="hit" data-a="pick" data-v="' + esc(p.no) + '"><b>' + esc(p.name) + '</b><span>' + esc(p.no) + '</span></button>'; }).join('') : '<span class="hint">' + (q ? '找不到這個名字' : '輸入姓名的其中一個字') + '</span>';
+    } else if (S.view === 'store') {
+      var list = ((S.init && S.init.stores) || []).filter(function (n) { return !S.filter || n.indexOf(S.filter) >= 0; });
+      document.querySelector('.list').innerHTML = list.length ? list.map(function (n) { return '<button class="row" data-a="pickStore" data-v="' + esc(n) + '">' + esc(n) + '</button>'; }).join('') : '<div class="hint" style="padding:16px">沒有符合的門市</div>';
+    }
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.target && /INPUT|TEXTAREA/.test(e.target.tagName)) {
+      if (e.key === 'Enter') { if (S.view === 'setup') onAction('setup'); else if (S.view === 'pin') onAction('pinOk'); }
+      return;
+    }
+    if (S.view === 'pad' && !S.search) {
+      if (/^\d$/.test(e.key)) onAction('d', e.key);
+      else if (e.key === 'Backspace') onAction('bs');
+      else if (e.key === 'Enter') onAction('next');
+    }
+  });
+
+  window.__pdaUpdate = function () { S.updateReady = true; if (S.view === 'pad' && !S.digits) goHome(); };
+  setInterval(function () { var c = document.getElementById('ck'); if (c) { var d = new Date(); c.textContent = pad2(d.getHours()) + ':' + pad2(d.getMinutes()); } }, 10000);
+  setInterval(flushQueue, 30000);
+  setInterval(function () { if (info.configured && S.view === 'pad' && !S.digits) loadInit().catch(function () {}); }, 15 * 60000);   // 名冊、設定每 15 分鐘更新
+
+  // ───── 啟動 ─────
+  try { HOST.ready(UI_VERSION); } catch (e) {}
+  if (!info.configured) { S.view = 'setup'; render(); }
+  else {
+    if (S.init) goHome(); else { S.view = 'boot'; render(); }
+    loadInit().then(function () { if (S.view === 'boot') goHome(); else if (S.view === 'pad' && !S.digits) render(); })
+      .catch(function (e) {
+        if (S.view !== 'boot' && !/金鑰/.test(e.message)) return;
+        if (/金鑰/.test(e.message)) { try { HOST.configure(''); } catch (x) {} info = hostInfo(); S.view = 'setup'; S.msg = '金鑰已經換過，請重新掃描設定碼。'; render(); }
+        else { S.msg = '連不上伺服器（' + e.message + '）。請確認網路，10 秒後重試。'; render(); setTimeout(function () { try { HOST.reload(); } catch (x) {} }, 10000); }
+      });
+  }
+})();
+</script>
+</body>
+</html>

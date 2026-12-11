@@ -1,384 +1,472 @@
 package tw.spx.pdapunch;
 
 import android.app.Activity;
-import android.content.SharedPreferences;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
 import android.view.WindowManager;
-import android.webkit.JavascriptInterface;
+import android.webkit.SslErrorHandler;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import android.widget.Toast;
 
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.webkit.JavaScriptReplyProxy;
+import androidx.webkit.WebMessageCompat;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+
+import com.google.zxing.integration.android.IntentIntegrator;
+import com.google.zxing.integration.android.IntentResult;
+
+import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
-import java.util.HashSet;
-import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.concurrent.atomic.AtomicInteger;
 
-/**
- * 跑店打卡的「殼」。
- *
- * 畫面是一份 HTML（assets/pda.html 是內建版；伺服器上版本比較新時下載雲端版改用，不用重裝 APK）。
- * 這個殼只做四件事：
- *   1. 保管 Web App 網址和 PDA 金鑰（掃設定碼寫入，畫面拿不到）
- *   2. 代替畫面連到 Web App（只放行白名單裡的 action）
- *   3. 記住這台 PDA 是哪家店
- *   4. 下載、檢查、切換打卡畫面；雲端版啟動失敗就退回內建版
- * 畫面本身不能連任何網路（setBlockNetworkLoads）、不能開別的網頁。
- */
-public class MainActivity extends Activity {
+public final class MainActivity extends Activity {
+    private static final String POINT_URL = "https://sp.spx.shopee.tw/";
+    private static final String POINT_HOST = "sp.spx.shopee.tw";
+    private static final String BRIDGE_ORIGIN = "https://sp.spx.shopee.tw";
+    private static final int MAX_BRIDGE_MESSAGE_CHARS = 64_000;
+    private static final long FIVE_MINUTES_MS = 5 * 60 * 1000L;
+    private static final long THIRTY_MINUTES_MS = 30 * 60 * 1000L;
 
-    private static final String BASE = "https://pda-punch.invalid/";
-    private static final Pattern VERSION = Pattern.compile("^<!-- pda-ui (\\d+(?:\\.\\d+){0,3}) -->");
-    private static final Set<String> ACTIONS = new HashSet<>(Arrays.asList("pdaInit", "pdaDay", "pdaPunch", "pdaPin"));
-    private static final long UPDATE_EVERY_MS = 30 * 60 * 1000L;
-    private static final long READY_TIMEOUT_MS = 8000L;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService workers = Executors.newFixedThreadPool(3);
+    private final AtomicInteger bridgeRequests = new AtomicInteger(0);
+    private SecureStore secureStore;
+    private PunchBridge punchBridge;
+    private WebView webView;
+    private TextView statusText;
+    private String embeddedUi = "";
+    private String bridgeScript = "";
+    private boolean bridgeReady;
+    private boolean setupDialogShown;
 
-    private WebView web;
-    private SharedPreferences sp;
-    private final ExecutorService io = Executors.newFixedThreadPool(3);
-    private final Handler main = new Handler(Looper.getMainLooper());
-
-    private volatile String uiSource = "builtin";   // 目前畫面是內建版還是雲端版
-    private volatile String uiVersion = "";         // 目前畫面的版本
-    private volatile boolean uiReady = false;       // 畫面有沒有回報「啟動成功」
-    private int loadSeq = 0;
-
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        sp = getSharedPreferences("pda", MODE_PRIVATE);
-        if (sp.getString("dev", "").isEmpty()) {
-            sp.edit().putString("dev", UUID.randomUUID().toString().replace("-", "").substring(0, 8)).apply();
-        }
-
-        web = new WebView(this);
-        WebSettings ws = web.getSettings();
-        ws.setJavaScriptEnabled(true);
-        ws.setDomStorageEnabled(true);
-        ws.setAllowFileAccess(false);
-        ws.setAllowContentAccess(false);
-        ws.setTextZoom(100);                         // 不跟著系統字體大小放大，版面才不會跑掉
-        ws.setSupportZoom(false);
-        ws.setBlockNetworkLoads(true);               // 畫面自己不能連網路，所有連線都走 PdaHost.api
-        web.setOverScrollMode(WebView.OVER_SCROLL_NEVER);
-        web.setWebViewClient(new WebViewClient() {
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return true;                         // 畫面不能跳到任何網址
+    private final Runnable periodicFlush = new Runnable() {
+        @Override public void run() {
+            if (punchBridge != null && punchBridge.queuedCount() > 0) {
+                workers.execute(() -> {
+                    JSONObject result = punchBridge.dispatch(localMessage("punchFlush"));
+                    mainHandler.post(() -> updateQueueStatus(result));
+                });
             }
-
-        });
-        web.addJavascriptInterface(new Host(), "PdaHost");
-        setContentView(web);
-        loadUi();
-        main.postDelayed(updateTick, 5000);
-    }
-
-    private final Runnable updateTick = new Runnable() {
-        @Override
-        public void run() {
-            checkCloud();
-            main.postDelayed(this, UPDATE_EVERY_MS);
+            mainHandler.postDelayed(this, FIVE_MINUTES_MS);
         }
     };
 
-    @Override
-    protected void onDestroy() {
-        main.removeCallbacksAndMessages(null);
-        io.shutdownNow();
-        if (web != null) web.destroy();
-        super.onDestroy();
-    }
-
-    @Override
-    @SuppressWarnings("deprecation")
-    public void onBackPressed() {
-        // 不處理返回鍵，避免誤觸離開打卡畫面
-    }
-
-    // ───────────────────────── 打卡畫面：選哪一份、載入、失敗退回 ─────────────────────────
-
-    private File cloudFile() {
-        return new File(getFilesDir(), "pda-cloud.html");
-    }
-
-    private static String versionOf(String html) {
-        if (html == null) return "";
-        Matcher m = VERSION.matcher(html.length() > 100 ? html.substring(0, 100) : html);
-        return m.find() ? m.group(1) : "";
-    }
-
-    /** a 比 b 新回傳正數 */
-    static int compareVersion(String a, String b) {
-        String[] x = a.isEmpty() ? new String[0] : a.split("\\.");
-        String[] y = b.isEmpty() ? new String[0] : b.split("\\.");
-        for (int i = 0; i < Math.max(x.length, y.length); i++) {
-            int p = i < x.length ? Integer.parseInt(x[i]) : 0;
-            int q = i < y.length ? Integer.parseInt(y[i]) : 0;
-            if (p != q) return p - q;
+    private final Runnable periodicUiCheck = new Runnable() {
+        @Override public void run() {
+            if (punchBridge != null) workers.execute(punchBridge::probeUi);
+            mainHandler.postDelayed(this, THIRTY_MINUTES_MS);
         }
-        return 0;
-    }
+    };
 
-    private String readBuiltin() {
-        try (InputStream in = getAssets().open("pda.html")) {
-            return new String(readAll(in), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return "<!-- pda-ui 0 --><html><body style='font:20px sans-serif;padding:24px'>內建畫面讀取失敗，請重新安裝 App。</body></html>";
+    @Override protected void onCreate(@Nullable Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        enterImmersiveMode();
+        secureStore = new SecureStore(this);
+        try {
+            embeddedUi = readAsset("ui.html");
+            bridgeScript = readAsset("bridge.js");
+        } catch (IOException ex) {
+            showFatal("無法讀取內建打卡畫面，請重新安裝 App。" );
+            return;
         }
+        punchBridge = new PunchBridge(secureStore, new WebAppClient(), embeddedUi);
+        buildWebView();
+        mainHandler.postDelayed(periodicFlush, FIVE_MINUTES_MS);
+        mainHandler.postDelayed(periodicUiCheck, THIRTY_MINUTES_MS);
+        if (secureStore.loadConfig() == null) mainHandler.postDelayed(this::showFirstRunSetup, 600);
     }
 
-    private String readCloud() {
-        File f = cloudFile();
-        if (!f.exists()) return null;
-        try (InputStream in = new FileInputStream(f)) {
-            return new String(readAll(in), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return null;
+    private void buildWebView() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.WHITE);
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.WHITE);
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setVerticalScrollBarEnabled(true);
+        webView.setHorizontalScrollBarEnabled(false);
+        webView.setKeepScreenOn(true);
+
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setTextZoom(100);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setSupportMultipleWindows(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) settings.setSafeBrowsingEnabled(true);
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(webView, "PunchNative",
+                    java.util.Collections.singleton(BRIDGE_ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> onBridgeMessage(message, sourceOrigin, isMainFrame, replyProxy));
+            bridgeReady = true;
+        } else {
+            bridgeReady = false;
         }
-    }
 
-    /** 雲端版要比內建版新、而且沒有在這台 PDA 啟動失敗過，才會採用 */
-    private String usableCloud(String builtin) {
-        String cloud = readCloud();
-        if (cloud == null) return null;
-        String cv = versionOf(cloud);
-        if (cv.isEmpty() || compareVersion(cv, versionOf(builtin)) <= 0) return null;
-        if (cv.equals(sp.getString("badUi", ""))) return null;
-        return cloud;
-    }
+        webView.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return handleNavigation(request.getUrl(), request.isForMainFrame());
+            }
 
-    private void loadUi() {
-        final String builtin = readBuiltin();
-        final String cloud = usableCloud(builtin);
-        final String html = cloud != null ? cloud : builtin;
-        uiSource = cloud != null ? "cloud" : "builtin";
-        uiVersion = versionOf(html);
-        uiReady = false;
-        final int seq = ++loadSeq;
-        web.loadDataWithBaseURL(BASE, html, "text/html", "UTF-8", null);
-        if (cloud != null) {
-            main.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if (seq != loadSeq || uiReady) return;
-                    sp.edit().putString("badUi", versionOf(cloud)).apply();   // 這個雲端版在這台啟動不了：記下來，改用內建版
-                    loadUi();
-                }
-            }, READY_TIMEOUT_MS);
-        }
-    }
+            @Override public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return handleNavigation(Uri.parse(url), true);
+            }
 
-    /** 問伺服器目前的畫面版本；比內建新就存下來，否則把之前存的雲端版拿掉（退版） */
-    private void checkCloud() {
-        final String url = sp.getString("url", "");
-        final String key = sp.getString("key", "");
-        if (url.isEmpty() || key.isEmpty()) return;
-        io.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    String builtin = readBuiltin();
-                    String cached = readCloud();
-                    String cachedVersion = cached == null ? "" : versionOf(cached);
-                    JSONObject q = new JSONObject();
-                    q.put("action", "pdaUi");
-                    q.put("key", key);
-                    q.put("have", cachedVersion.isEmpty() ? versionOf(builtin) : cachedVersion);
-                    JSONObject r = new JSONObject(httpPost(url, q.toString()));
-                    if (!r.optBoolean("ok")) return;
-                    String sv = r.optString("version", "");
-                    if (sv.isEmpty()) return;
-                    String code = r.optString("code", "");
-                    boolean changed = false;
-                    if (compareVersion(sv, versionOf(builtin)) <= 0) {
-                        if (cached != null) changed = cloudFile().delete();
-                    } else if (!code.isEmpty() && !sv.equals(cachedVersion)) {
-                        boolean valid = sv.equals(versionOf(code)) && code.length() > 3000
-                                && code.contains("PdaHost") && code.trim().endsWith("</html>");
-                        if (valid) {
-                            File tmp = new File(getFilesDir(), "pda-cloud.tmp");
-                            try (OutputStream out = new FileOutputStream(tmp)) {
-                                out.write(code.getBytes(StandardCharsets.UTF_8));
-                            }
-                            changed = tmp.renameTo(cloudFile());
-                        }
-                    }
-                    if (!changed) return;
-                    main.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            String next = usableCloud(readBuiltin());
-                            String nextVersion = next != null ? versionOf(next) : versionOf(readBuiltin());
-                            if (nextVersion.equals(uiVersion)) return;
-                            if (!uiReady) { loadUi(); return; }
-                            web.evaluateJavascript("window.__pdaUpdate&&window.__pdaUpdate()", null);   // 畫面閒置時自己會呼叫 reload
-                        }
-                    });
-                } catch (Exception ignored) {
-                    // 連不上就維持現狀，30 分鐘後再試
-                }
+            @Override public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (isPointUri(Uri.parse(url))) injectPunchUi();
+                setStatus(isPointUri(Uri.parse(url)) ? "Point" : "登入中");
+            }
+
+            @Override public void onReceivedSslError(WebView view, SslErrorHandler handler, android.net.http.SslError error) {
+                handler.cancel();
+                showToast("安全連線無法驗證，已停止開啟此頁面。" );
             }
         });
+        webView.setWebChromeClient(new WebChromeClient());
+        root.addView(webView, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        Button settingsButton = new Button(this);
+        settingsButton.setText("⚙");
+        settingsButton.setTextSize(22);
+        settingsButton.setTextColor(Color.WHITE);
+        settingsButton.setAllCaps(false);
+        settingsButton.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xCC17212B));
+        settingsButton.setContentDescription("門市打卡設定");
+        settingsButton.setOnClickListener(view -> showSettingsMenu());
+        FrameLayout.LayoutParams buttonParams = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END);
+        buttonParams.setMargins(0, dp(8), dp(8), 0);
+        root.addView(settingsButton, buttonParams);
+
+        statusText = new TextView(this);
+        statusText.setTextColor(Color.WHITE);
+        statusText.setTextSize(10);
+        statusText.setPadding(dp(7), dp(3), dp(7), dp(3));
+        statusText.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xAA17212B));
+        statusText.setBackgroundColor(0xAA17212B);
+        FrameLayout.LayoutParams statusParams = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+        statusParams.setMargins(dp(6), dp(10), 0, 0);
+        root.addView(statusText, statusParams);
+        setContentView(root);
+
+        if (!bridgeReady) {
+            showFatal("這台 PDA 的 Android System WebView 版本太舊，請先更新 WebView 後再使用。" );
+            return;
+        }
+        webView.loadUrl(POINT_URL);
     }
 
-    // ───────────────────────── 連線 ─────────────────────────
-
-    private static byte[] readAll(InputStream in) throws Exception {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        return out.toByteArray();
-    }
-
-    /** POST 到 Apps Script Web App。它會回 302 轉到 googleusercontent，要改用 GET 去拿結果。 */
-    private static String httpPost(String url, String body) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setInstanceFollowRedirects(false);
-        c.setConnectTimeout(10000);
-        c.setReadTimeout(25000);
-        c.setRequestMethod("POST");
-        c.setDoOutput(true);
-        c.setRequestProperty("Content-Type", "text/plain;charset=utf-8");
-        try (OutputStream out = c.getOutputStream()) {
-            out.write(body.getBytes(StandardCharsets.UTF_8));
+    private void onBridgeMessage(WebMessageCompat message, Uri sourceOrigin, boolean isMainFrame, JavaScriptReplyProxy replyProxy) {
+        String payload = message == null ? null : message.getData();
+        if (!isMainFrame || !isExactBridgeOrigin(sourceOrigin) || webView == null || !isPointUri(Uri.parse(webView.getUrl() == null ? "about:blank" : webView.getUrl()))) {
+            replyProxy.postMessage("{\"id\":\"\",\"result\":{\"ok\":false,\"error\":\"不允許的頁面來源。\"}}");
+            return;
         }
-        int code = c.getResponseCode();
-        for (int hop = 0; hop < 5 && (code == 301 || code == 302 || code == 303 || code == 307); hop++) {
-            String next = c.getHeaderField("Location");
-            c.disconnect();
-            if (next == null || !next.startsWith("https://")) throw new Exception("bad redirect");
-            c = (HttpURLConnection) new URL(next).openConnection();
-            c.setInstanceFollowRedirects(false);
-            c.setConnectTimeout(10000);
-            c.setReadTimeout(25000);
-            code = c.getResponseCode();
+        if (payload == null || payload.length() > MAX_BRIDGE_MESSAGE_CHARS) {
+            replyProxy.postMessage("{\"id\":\"\",\"result\":{\"ok\":false,\"error\":\"訊息超過大小限制。\"}}");
+            return;
         }
-        if (code != 200) {
-            c.disconnect();
-            throw new Exception("HTTP " + code);
+        final JSONObject envelope;
+        final String id;
+        final JSONObject messageObject;
+        try {
+            envelope = new JSONObject(payload);
+            id = envelope.optString("id", "");
+            messageObject = envelope.optJSONObject("message");
+            if (id.length() > 64 || messageObject == null) throw new JSONException("Invalid request");
+        } catch (JSONException ex) {
+            replyProxy.postMessage("{\"id\":\"\",\"result\":{\"ok\":false,\"error\":\"訊息格式不正確。\"}}");
+            return;
         }
-        try (InputStream in = c.getInputStream()) {
-            return new String(readAll(in), StandardCharsets.UTF_8);
-        } finally {
-            c.disconnect();
-        }
-    }
-
-    private void callback(final String id, final boolean ok, final String text) {
-        main.post(new Runnable() {
-            @Override
-            public void run() {
-                web.evaluateJavascript("window.__pdaCb&&window.__pdaCb(" + JSONObject.quote(id) + "," + ok + "," + JSONObject.quote(text) + ")", null);
-            }
-        });
-    }
-
-    // ───────────────────────── 給畫面呼叫的介面（window.PdaHost） ─────────────────────────
-
-    private class Host {
-
-        @JavascriptInterface
-        public String info() {
+        bridgeRequests.incrementAndGet();
+        workers.execute(() -> {
+            JSONObject result;
+            try { result = punchBridge.dispatch(messageObject); }
+            finally { bridgeRequests.decrementAndGet(); }
+            final String response;
             try {
-                JSONObject o = new JSONObject();
-                o.put("app", BuildConfig.VERSION_NAME);
-                o.put("ui", uiSource);
-                o.put("configured", !sp.getString("url", "").isEmpty() && !sp.getString("key", "").isEmpty());
-                o.put("store", sp.getString("store", ""));
-                o.put("dev", sp.getString("dev", ""));
-                return o.toString();
-            } catch (Exception e) {
-                return "{}";
-            }
-        }
-
-        /** 設定碼＝PDA1|Web App 網址|金鑰。傳空字串＝清掉網址和金鑰（門市設定保留）。回傳空字串＝成功，否則是錯誤訊息。 */
-        @JavascriptInterface
-        public String configure(String code) {
-            code = code == null ? "" : code.trim();
-            if (code.isEmpty()) {
-                sp.edit().remove("url").remove("key").apply();
-                return "";
-            }
-            String[] p = code.split("\\|");
-            if (p.length != 3 || !"PDA1".equals(p[0].trim())) return "這不是 PDA 設定碼，請重新掃描。";
-            String url = p[1].trim(), key = p[2].trim();
-            if (!url.startsWith("https://script.google.com/") || !url.endsWith("/exec")) return "設定碼裡的網址不對（要是結尾 /exec 的 Web App 網址）。";
-            if (!key.matches("[A-Za-z0-9]{12,60}")) return "設定碼裡的金鑰格式不對。";
-            sp.edit().putString("url", url).putString("key", key).apply();
-            return "";
-        }
-
-        @JavascriptInterface
-        public void setStore(String name) {
-            sp.edit().putString("store", name == null ? "" : name.trim()).apply();
-        }
-
-        @JavascriptInterface
-        public void ready(String version) {
-            uiReady = true;
-        }
-
-        @JavascriptInterface
-        public void reload() {
-            main.post(new Runnable() {
-                @Override
-                public void run() {
-                    loadUi();
-                }
-            });
-        }
-
-        @JavascriptInterface
-        public void checkUpdate() {
-            checkCloud();
-        }
-
-        @JavascriptInterface
-        public void api(final String id, final String body) {
-            final String url = sp.getString("url", "");
-            final String key = sp.getString("key", "");
-            if (url.isEmpty() || key.isEmpty()) {
-                callback(id, false, "還沒有設定");
+                JSONObject out = new JSONObject();
+                out.put("id", id);
+                out.put("result", result);
+                response = out.toString();
+            } catch (JSONException ex) {
                 return;
             }
-            io.execute(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        JSONObject q = new JSONObject(body);
-                        if (!ACTIONS.contains(q.optString("action"))) {
-                            callback(id, false, "不允許的要求");
-                            return;
-                        }
-                        q.put("key", key);
-                        callback(id, true, httpPost(url, q.toString()));
-                    } catch (Exception e) {
-                        callback(id, false, "連不上伺服器");
-                    }
+            mainHandler.post(() -> {
+                if (webView != null && isPointUri(Uri.parse(webView.getUrl() == null ? "about:blank" : webView.getUrl()))) {
+                    try { replyProxy.postMessage(response); } catch (RuntimeException ignored) { }
                 }
             });
+        });
+    }
+
+    private void injectPunchUi() {
+        if (webView == null || !bridgeReady) return;
+        String ui = embeddedUi + "\n//# sourceURL=store-punch-embedded-ui.js";
+        webView.evaluateJavascript(ui, ignored -> {
+            if (webView != null && isPointUri(Uri.parse(webView.getUrl() == null ? "about:blank" : webView.getUrl()))) {
+                String version = embeddedUi.split("\\r?\\n", 2)[0].replace("// punch-ui ", "");
+                webView.evaluateJavascript(bridgeScript.replace("__EMBEDDED_UI_VERSION__", version), null);
+            }
+        });
+    }
+
+    private boolean handleNavigation(Uri uri, boolean mainFrame) {
+        if (!mainFrame) return false;
+        if (isAllowedWebUri(uri)) return false;
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if ("https".equals(scheme) || "mailto".equals(scheme) || "tel".equals(scheme)) {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); }
+            catch (ActivityNotFoundException ignored) { showToast("這個連結無法在裝置上開啟。" ); }
         }
+        return true;
+    }
+
+    private static boolean isAllowedWebUri(Uri uri) {
+        if (uri == null || !"https".equalsIgnoreCase(uri.getScheme())) return false;
+        String host = uri.getHost();
+        if (host == null) return false;
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        return host.equals(POINT_HOST) || host.equals("shopee.tw") || host.endsWith(".shopee.tw") ||
+                host.equals("shopee.com") || host.endsWith(".shopee.com") ||
+                host.equals("google.com") || host.endsWith(".google.com") ||
+                host.equals("googleusercontent.com") || host.endsWith(".googleusercontent.com") ||
+                host.equals("gstatic.com") || host.endsWith(".gstatic.com") ||
+                host.equals("googleapis.com") || host.endsWith(".googleapis.com");
+    }
+
+    private static boolean isPointUri(Uri uri) {
+        return uri != null && "https".equalsIgnoreCase(uri.getScheme()) && POINT_HOST.equalsIgnoreCase(uri.getHost()) &&
+                (uri.getPort() == -1 || uri.getPort() == 443);
+    }
+
+    private static boolean isExactBridgeOrigin(Uri uri) {
+        return uri != null && "https".equalsIgnoreCase(uri.getScheme()) && POINT_HOST.equalsIgnoreCase(uri.getHost()) &&
+                (uri.getPort() == -1 || uri.getPort() == 443);
+    }
+
+    private void showFirstRunSetup() {
+        if (setupDialogShown || secureStore.loadConfig() != null || isFinishing()) return;
+        setupDialogShown = true;
+        new AlertDialog.Builder(this)
+                .setTitle("設定這台門市 PDA")
+                .setMessage("先掃描由系統管理員提供的門市設定碼，再開始使用打卡。設定碼會加密保存在這台裝置，不會放進 App 或打卡畫面。" )
+                .setPositiveButton("掃描設定碼", (dialog, which) -> scanSetupCode())
+                .setNegativeButton("稍後", (dialog, which) -> setupDialogShown = false)
+                .setOnCancelListener(dialog -> setupDialogShown = false)
+                .show();
+    }
+
+    private void showSettingsMenu() {
+        int queued = punchBridge.queuedCount();
+        PunchConfig config = secureStore.loadConfig();
+        String summary = config == null ? "尚未設定雲端連線。" : "已設定門市打卡。";
+        summary += "\n待補送紀錄：" + queued + " 筆";
+        String[] options = config == null
+                ? new String[]{"掃描門市設定碼", "補送離線紀錄", "重新載入 Point", "關於與版本"}
+                : new String[]{"掃描／更新設定碼", "補送離線紀錄", "清除門市設定", "重新載入 Point", "關於與版本"};
+        new AlertDialog.Builder(this).setTitle("門市打卡").setMessage(summary).setItems(options, (dialog, which) -> {
+            String selected = options[which];
+            if (selected.contains("設定碼")) scanSetupCode();
+            else if (selected.contains("補送")) flushQueueNow(true);
+            else if (selected.contains("清除")) confirmClearConfig();
+            else if (selected.contains("重新載入")) reloadPoint();
+            else showAbout();
+        }).show();
+    }
+
+    private void scanSetupCode() {
+        try {
+            IntentIntegrator scanner = new IntentIntegrator(this);
+            scanner.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
+            scanner.setPrompt("掃描系統管理員提供的設定碼");
+            scanner.setBeepEnabled(false);
+            scanner.setBarcodeImageEnabled(false);
+            scanner.setOrientationLocked(true);
+            scanner.initiateScan();
+        } catch (RuntimeException ex) {
+            setupDialogShown = false;
+            showToast("無法開啟掃描器，請檢查相機權限。" );
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
+        IntentResult result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data);
+        if (result != null) {
+            setupDialogShown = false;
+            if (result.getContents() == null) return;
+            if (punchBridge.queuedCount() > 0 || punchBridge.isFlushRunning() || bridgeRequests.get() > 0) {
+                showToast("仍有待補送紀錄，先補送完成後才能更換門市設定。" );
+                return;
+            }
+            try {
+                PunchConfig config = PunchConfig.fromQr(result.getContents());
+                secureStore.clearLastStoreAndCaches();
+                secureStore.saveConfig(config);
+                workers.execute(punchBridge::probeUi);
+                showToast("門市設定已安全保存，正在重新整理 Point。" );
+                reloadPoint();
+            } catch (Exception ex) {
+                showToast(ex.getMessage() == null ? "設定碼無效，請向系統管理員索取新設定碼。" : ex.getMessage());
+                if (secureStore.loadConfig() == null) mainHandler.postDelayed(this::showFirstRunSetup, 300);
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    private void flushQueueNow(boolean notify) {
+        if (punchBridge == null) return;
+        workers.execute(() -> {
+            JSONObject result = punchBridge.dispatch(localMessage("punchFlush"));
+            mainHandler.post(() -> {
+                updateQueueStatus(result);
+                if (notify) {
+                    String text = result.optInt("sent", 0) + " 筆已補送，尚有 " + result.optInt("remaining", 0) + " 筆待處理。";
+                    if (!result.optString("error", "").isEmpty()) text += " " + result.optString("error");
+                    showToast(text);
+                }
+            });
+        });
+    }
+
+    private void updateQueueStatus(JSONObject result) {
+        if (statusText == null || result == null) return;
+        int remaining = result.optInt("remaining", punchBridge.queuedCount());
+        setStatus(remaining == 0 ? "Point" : "待補送 " + remaining);
+    }
+
+    private void confirmClearConfig() {
+        if (punchBridge.queuedCount() > 0 || punchBridge.isFlushRunning() || bridgeRequests.get() > 0) {
+            showToast("仍有待補送紀錄，為避免送錯門市，暫時不能清除設定。" );
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("清除門市設定？")
+                .setMessage("清除後，這台 PDA 需要重新掃描設定碼才能打卡。" )
+                .setNegativeButton("取消", null)
+                .setPositiveButton("清除", (dialog, which) -> {
+                    secureStore.clearConfig();
+                    secureStore.clearLastStoreAndCaches();
+                    showToast("門市設定已從這台裝置清除。" );
+                }).show();
+    }
+
+    private void reloadPoint() {
+        if (webView != null) webView.loadUrl(POINT_URL);
+    }
+
+    private void showAbout() {
+        String version = embeddedUi.isEmpty() ? "未知" : embeddedUi.split("\\r?\\n", 2)[0].replace("// punch-ui ", "");
+        new AlertDialog.Builder(this)
+                .setTitle("門市上下班打卡")
+                .setMessage("內建畫面版本：" + version + "\n\nApp 不讀取或複製 Point Cookie。門市登入狀態由 WebView 自己保存。" )
+                .setPositiveButton("關閉", null)
+                .show();
+    }
+
+    private String readAsset(String name) throws IOException {
+        try (InputStream input = getAssets().open(name); java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+            return output.toString(StandardCharsets.UTF_8.name());
+        }
+    }
+
+    private void setStatus(String text) {
+        if (statusText != null) statusText.setText(text);
+    }
+
+    private static JSONObject localMessage(String type) {
+        JSONObject message = new JSONObject();
+        try { message.put("type", type); } catch (JSONException ignored) { }
+        return message;
+    }
+
+    private void showFatal(String message) {
+        new AlertDialog.Builder(this).setTitle("無法啟動").setMessage(message)
+                .setPositiveButton("關閉", (dialog, which) -> finish()).show();
+    }
+
+    private void showToast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private int dp(int value) { return (int) (value * getResources().getDisplayMetrics().density + 0.5f); }
+
+    private void enterImmersiveMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            getWindow().setDecorFitsSystemWindows(false);
+            android.view.WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                controller.hide(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
+                controller.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (webView != null) webView.onResume();
+        if (punchBridge != null) {
+            workers.execute(punchBridge::probeUi);
+            if (punchBridge.queuedCount() > 0) flushQueueNow(false);
+        }
+    }
+
+    @Override protected void onPause() {
+        if (webView != null) webView.onPause();
+        super.onPause();
+    }
+
+    @Override public void onBackPressed() {
+        // Keep the PDA in the punch screen; use the settings menu to reload or leave the app.
+    }
+
+    @Override protected void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
+        workers.shutdownNow();
+        if (webView != null) {
+            webView.stopLoading();
+            webView.removeAllViews();
+            webView.destroy();
+            webView = null;
+        }
+        super.onDestroy();
     }
 }

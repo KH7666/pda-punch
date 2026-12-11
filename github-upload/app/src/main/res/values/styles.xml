@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="orange">#EE4D2D</color>
-    <color name="paper">#FAF7F5</color>
-    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:statusBarColor">@color/orange</item>
-        <item name="android:navigationBarColor">@color/paper</item>
-        <item name="android:windowBackground">@color/paper</item>
-        <item name="android:colorAccent">@color/orange</item>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#EE4D2D</item>
+        <item name="android:navigationBarColor">#101828</item>
+        <item name="android:statusBarColor">#101828</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+    <style name="ScannerTheme" parent="AppTheme">
+        <item name="android:windowActionBar">false</item>
     </style>
 </resources>

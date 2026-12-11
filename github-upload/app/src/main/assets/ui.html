@@ -1,0 +1,1275 @@
+// punch-ui 1.10.2
+// 門市上下班打卡 — 在 SPX Point 頁面上的打卡畫面
+// 流程：九宮格輸入工號 → 確認 → 直接呼叫 Point API 建立打卡 TO（跟手動「列印物流箱單」送出的內容完全一樣）→ 成功畫面
+// 打卡後從 Google Sheet 的打卡紀錄算出當天的上班／下班時間和總工時（跨門市也配得起來）。
+// 不使用任何 cookie 複製：用的就是這個分頁目前的 Point 登入。被登出時改走「備援打卡」寫進 Google Sheet。
+// 這個檔案是「打卡畫面的程式」。擴充功能裡有一份（內建），「在職員工資料表」的 Apps Script 裡也有一份（雲端，檔名 ui）。
+// 雲端那份版本比較新時，門市電腦會自動改用雲端版，不用重裝擴充。第一行的版本號就是用來比較的。
+// HOST 由 boot.js 提供：send(msg)、storeGet()、storeSet(v)、onOpen(cb)、reload(open)、cfg、uiVersion、uiSource、autoOpen
+var __punchUiMain = function (HOST) {
+  'use strict';
+  if (window.top !== window || document.getElementById('store-punch-host')) return;
+  var dead = false;
+
+  var API = 'https://sp.spx.shopee.tw/sp-api';
+  var cfg = Object.assign({}, HOST.cfg || {});
+  var state = {
+    view: 'closed',      // closed | pad | confirm | working | done
+    store: null,         // {point, name}
+    loggedOut: false,
+    list: null,          // Web App 回傳
+    listNote: '',
+    query: '',
+    digits: '',          // 九宮格目前輸入的數字
+    showSearch: false,   // 「忘記工號？用姓名查」
+    multi: null,         // 「多段班出勤」表單的內容
+    enabled: null,       // 這家門市有沒有開放打卡：null＝還不知道、true、false（由 Sheet 決定）
+    stale: false,        // 擴充功能剛被重新載入，這個頁面要重新整理才能用
+    day: null,           // 這位夥伴今天（營業日）已經打過的卡，來自 Sheet
+    person: null,        // {no, name, store}
+    dup: null,           // {minutes}
+    nth: null,           // 今日第幾次
+    result: null,
+    closeTimer: null,
+    countdown: 0,
+    cross: null,         // 跨區支援中：{mgrs:[區經理…], mgr:'A、B', sup, people:[別區的 {no,name,store}], all:[本區＋別區], at}
+    x: null,             // 跨區支援的輸入過程：{pass, groups, areas:{區經理:[地區…]}, byCounty:{區經理:{縣市:[地區…]}}, regions:[{name,counties}], region, county, all:[全部區經理], q:搜尋字, picks:[勾到的區經理], max, error, busy}
+    own: 'ok',           // 這個工號是不是本區的人：ok｜wait（正在問雲端）
+    otherArea: false,    // 別區的工號（設定成只提醒、不擋的時候用）
+    enWhy: '',           // enabled＝false 的原因：''＝雲端說沒開放｜'store'＝讀不到現在是哪家門市｜'net'＝問不到雲端
+    staff: false,        // 九宮格現在是「區經理／店長打卡」（SPTTW 工號）
+    staffAt: 0,          // 上一次在那個模式按鍵的時間（放著不用會自己回到夥伴打卡）
+    sreg: null,          // 第一次使用的登記畫面：{no, name, role, error, busy}
+    clockOff: 0          // 雲端時間 − 這台電腦的時間（毫秒）
+  };
+
+  // ───────── 小工具 ─────────
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]; }); }
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function tw(d) { return new Date(d.getTime() + (d.getTimezoneOffset() + 480) * 60000); } // 轉成台北牆上時間
+  function fmtDate(d) { var t = tw(d); return t.getFullYear() + '-' + pad(t.getMonth() + 1) + '-' + pad(t.getDate()); }
+  function fmtTime(d) { var t = tw(d); return pad(t.getHours()) + ':' + pad(t.getMinutes()) + ':' + pad(t.getSeconds()); }
+  function weekday(d) { return '日一二三四五六'.charAt(tw(d).getDay()); }
+  function businessDayStart(now) { // 今天營業日的起點（台北 04:00）
+    var t = tw(now); var shifted = new Date(t.getTime() - 4 * 3600000);
+    var start = new Date(shifted.getFullYear(), shifted.getMonth(), shifted.getDate(), 4, 0, 0);
+    return new Date(start.getTime() - (now.getTimezoneOffset() + 480) * 60000);
+  }
+  function randCode() { var a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789', s = ''; for (var i = 0; i < 4; i++) s += a.charAt(Math.floor(Math.random() * a.length)); return s; }
+  function normNo(s) { return String(s || '').trim().toUpperCase().replace(/\s+/g, ''); }
+  function validNo(s) { return /^SPX\d{4,5}$/.test(s); }
+  function hm(d) { var t = tw(d); return pad(t.getHours()) + ':' + pad(t.getMinutes()); }
+  function parseTw(s) { var d = new Date(String(s || '').replace(' ', 'T') + '+08:00'); return isNaN(d.getTime()) ? null : d; }
+  function fmtDur(min) { return Math.floor(min / 60) + ' 小時 ' + (min % 60) + ' 分'; }
+  function shortStore(n) { return String(n || '').replace(/\s*-\s*智取店$/, '').replace(/店$/, ''); }
+  // 依時間排好的打卡 → 第 1、2 張一段，第 3、4 張一段…；單數張＝最後一段還在上班中
+  function calcDay(recs) {
+    var list = (recs || []).filter(function (r) { return r && r.t; }).slice().sort(function (a, b) { return a.t - b.t; });
+    var segs = [], total = 0;
+    for (var i = 0; i < list.length; i += 2) {
+      var a = list[i], b = list[i + 1] || null;
+      var min = b ? Math.max(0, Math.floor(b.t.getTime() / 60000) - Math.floor(a.t.getTime() / 60000)) : null;
+      if (min != null) total += min;
+      segs.push({ on: a, off: b, min: min });
+    }
+    return { segs: segs, total: total, open: list.length % 2 === 1, count: list.length };
+  }
+  function send(msg) {
+    var none = { ok: false, error: '擴充功能沒有回應' };
+    return HOST.send(msg).then(function (r) { return r || none; }, function () { return none; });
+  }
+  function sha256Hex(s) {
+    return crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)).then(function (buf) {
+      return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+    });
+  }
+  // 目前用哪一份名單：平常是「這家店的區經理」底下的夥伴；跨區支援中＝本區的夥伴＋勾到的那幾位區經理（最多 3 區）的夥伴
+  function ownPeople() { return (state.list && state.list.all) || []; }
+  function people() {
+    var C = state.cross, own = ownPeople();
+    if (!C) return own;
+    if (C.all && C.allFor === own) return C.all;                       // 本區名單重新讀過就重新合併
+    var seen = {}, out = [];
+    own.concat(C.people || []).forEach(function (p) { var k = normNo(p.no); if (k && !seen[k]) { seen[k] = true; out.push(p); } });
+    out.sort(function (a, b) { var s = normNo(a.no), t = normNo(b.no); return s < t ? -1 : (s > t ? 1 : 0); });
+    C.all = out; C.allFor = own;
+    return out;
+  }
+  // 是不是「跨區支援帶進來的別區夥伴」（本區的夥伴不算）
+  function xIsGuest(no) {
+    if (!state.cross) return false;
+    var k = normNo(no), has = function (a) { return a.some(function (p) { return normNo(p.no) === k; }); };
+    return has(state.cross.people || []) && !has(ownPeople());
+  }
+  function noDigits(no) { return normNo(no).replace(/^[A-Z]+/, ''); }
+  // 區經理／店長打卡：工號的樣子由雲端給（prefix＋min～max 位數字）；雲端連不上時用內建的
+  var SF_DEF = { prefix: 'SPTTW', min: 4, max: 5, roles: ['區經理', '店長'] };
+  function SF() {
+    var L = state.list;
+    if (!L) return SF_DEF;
+    var m = L.settings && L.settings.staff;
+    return m && m.prefix ? m : null;                                   // 雲端還是舊版＝沒有這個功能
+  }
+  function sfCfg() { return SF() || SF_DEF; }
+  function padPre() { return state.staff ? sfCfg().prefix : 'SPX'; }
+  function padMin() { return state.staff ? (Number(sfCfg().min) || 4) : 4; }
+  function padMax() { return state.staff ? (Number(sfCfg().max) || 5) : 5; }
+  function noRoster() { return !state.cross && !!(state.list && state.list.settings && state.list.settings.roster === false); }
+
+  // ───────── Point API ─────────
+  function LoggedOut(msg) { this.loggedOut = true; this.message = msg || 'Point 已登出'; }
+  async function sp(path, opt) {
+    var res;
+    try {
+      res = await fetch(API + path, Object.assign({ credentials: 'include' }, opt || {}));
+    } catch (e) { var err = new Error('連不上 Point（網路問題）'); err.network = true; throw err; }
+    if (res.status === 401 || res.status === 403) throw new LoggedOut();
+    var j = null;
+    try { j = await res.json(); } catch (e) { throw new Error('Point 回應異常（HTTP ' + res.status + '）'); }
+    if (j && (j.retcode === 401 || /spx_cid|spx_sp_cid|login/i.test(String(j.message || '')) && j.retcode !== 0)) throw new LoggedOut();
+    return { j: j, res: res };
+  }
+
+  async function loadStore() {
+    try {
+      var r = await sp('/current_user?ignore_point_list_flag=true');
+      var d = (r.j && r.j.data) || {};
+      if (r.j.retcode !== 0 || !d.current_point_id) throw new LoggedOut();
+      state.loggedOut = false;
+      state.store = { point: d.current_point_id, name: d.current_point_name || '' };
+      try { Promise.resolve(HOST.storeSet(state.store)).catch(function () {}); } catch (e) {}
+    } catch (e) {
+      state.loggedOut = true;
+      if (!state.store) {
+        state.store = (await HOST.storeGet()) || null;
+      }
+    }
+  }
+
+  // 這位夥伴今天在這家店打過幾次、最後一次是幾分鐘前（讀 Point 自己的打卡 TO 清單）
+  async function readTodayPunches(no) {
+    var now = new Date(), nowS = Math.floor(now.getTime() / 1000);
+    var r = await sp('/point/sorting/box_to/transport/list?pageno=1&count=200&to_pack_id=' + encodeURIComponent(state.packId || cfg.toPackId) +
+      '&mtime_start=' + (nowS - 26 * 3600) + '&mtime_end=' + (nowS + 600));
+    var list = (r.j && r.j.data && r.j.data.list) || [];
+    var startS = Math.floor(businessDayStart(now).getTime() / 1000);
+    var mine = list.filter(function (x) { return normNo(x.task_name) === no && Number(x.ctime) >= startS; })
+      .sort(function (a, b) { return Number(b.ctime) - Number(a.ctime); });
+    return { rows: mine, count: mine.length, lastAgoMin: mine.length ? (nowS - Number(mine[0].ctime)) / 60 : null };
+  }
+
+  async function createPunchTO(no) {
+    // 1) To Pack
+    var packs = await sp('/point/sorting/transport/pack/list');
+    var plist = (packs.j && packs.j.data && (packs.j.data.list || packs.j.data)) || [];
+    if (!Array.isArray(plist)) plist = [];
+    var pack = plist.find(function (p) { return p.pack_name === cfg.toPackName; }) || plist.find(function (p) { return Number(p.id) === Number(cfg.toPackId); });
+    if (!pack) throw new Error('這個帳號看不到打卡用的 To Pack「' + cfg.toPackName + '」');
+    state.packId = pack.id;
+    // 2) 目的地（SOC N / SOC S）
+    var rec = await sp('/point/sorting/box_to/transport/receiver_info?receiver_type=1');
+    var rlist = (rec.j && rec.j.data && rec.j.data.receiver_info_list) || [];
+    var station = (state.list && state.list.store && state.list.store.station) || cfg.station || 'SOC N';
+    var receiver = rlist.find(function (x) { return String(x.to_dest_station_name || '').trim() === station; });
+    if (!receiver) {                                                   // 設定的站點不在清單裡：清單上剛好只有一個 SOC 就用它
+      var socs = rlist.filter(function (x) { return /^SOC(\s|$)/i.test(String(x.to_dest_station_name || '').trim()); });
+      if (socs.length === 1) { receiver = socs[0]; station = String(receiver.to_dest_station_name).trim(); }
+    }
+    if (!receiver) throw new Error('目的地清單裡沒有「' + station + '」');
+    // 3) 建立（跟畫面上按「已確認數量，列印箱單」送出的內容相同）
+    var t0 = Math.floor(Date.now() / 1000);
+    var r = await sp('/point/sorting/box_to/transport_group/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to_create_count: 1,
+        to_pack_id: pack.id,
+        to_pack_name: pack.pack_name,
+        task_name: no,
+        receiver_info: { receiver_type: 1, receiver: receiver }
+      })
+    });
+    if (!r.j || r.j.retcode !== 0) throw new Error('Point 拒絕建立打卡單：' + ((r.j && r.j.message) || '未知原因'));
+    // 4) 用清單回查，拿伺服器的建立時間和 TO 單號
+    var gid = r.j.data && typeof r.j.data === 'object' ? r.j.data.to_group_id : r.j.data;
+    var out = { time: null, toNumber: '', station: station, timeSource: '', groupId: gid || '' };
+    var hdr = r.res.headers.get('date');
+    if (hdr && !isNaN(Date.parse(hdr))) { out.time = new Date(Date.parse(hdr)); out.timeSource = 'Point 伺服器'; }
+    for (var i = 0; i < 3 && !out.toNumber; i++) {
+      try {
+        var p = await readTodayPunches(no);
+        var hit = p.rows.find(function (x) { return Number(x.ctime) >= t0 - 30; });
+        if (hit) { out.toNumber = hit.to_number || ''; out.time = new Date(Number(hit.ctime) * 1000); out.timeSource = 'Point 伺服器'; out.count = p.count; out.rows = p.rows; break; }
+      } catch (e) { /* 回查失敗不影響打卡結果 */ }
+      await new Promise(function (res) { setTimeout(res, 700); });
+    }
+    return out;
+  }
+
+  // ───────── 打卡主流程 ─────────
+  async function choose(person) {
+    state.person = person; state.dup = null; state.nth = null; state.day = null;
+    var L = state.list, lock = !!(L && L.settings && L.settings.areaLock), mine = !!findByNo(person.no);
+    state.otherArea = false;
+    state.own = lock && !mine && !person.staff ? 'wait' : 'ok';                         // 不在目前名單裡的工號：先問雲端他是哪一區的人，問到之前不能按確認
+    state.view = 'confirm'; render();
+    if (state.own === 'wait') setTimeout(function () {                 // 雲端 8 秒沒回：不擋（連不上雲端時不能讓大家都打不了卡）
+      if (state.person === person && state.own === 'wait') { state.own = 'ok'; if (state.view === 'confirm') render(); }
+    }, 8000);
+    send({ type: 'punchGetDay', no: person.no }).then(function (r) {
+      if (state.person !== person || state.view !== 'confirm') return;
+      var d = r && r.ok && r.data;
+      if (d && Array.isArray(d.day)) { state.day = d.day; state.nth = d.day.length + 1; }
+      var o = d && d.ownerKnown ? d.owner : null;                      // 公司名單上沒有這個工號（新進）或問不到 → 不擋
+      var away = !person.staff && !mine && !!(o && o.mgr) && !!(L && L.area && L.area.mgr) && o.mgr !== L.area.mgr && !(state.cross && state.cross.mgrs.indexOf(o.mgr) >= 0);
+      state.own = 'ok';
+      if (away && lock) state.view = 'xblock'; else state.otherArea = away;
+      render();
+    });
+    if (state.loggedOut) return;
+    try {
+      var p = await readTodayPunches(person.no);
+      if (state.person !== person || state.view !== 'confirm') return;
+      if (state.day == null) state.nth = p.count + 1;
+      var limit = Number(cfg.dupMinutes) || 5;
+      if (p.lastAgoMin != null && p.lastAgoMin < limit) state.dup = { minutes: Math.max(0, Math.floor(p.lastAgoMin)) };
+      render();
+    } catch (e) {
+      if (e && e.loggedOut) { state.loggedOut = true; render(); }
+    }
+  }
+
+  async function doPunch() {
+    var person = state.person; if (!person || state.own !== 'ok') return;
+    if (state.enabled === false) { showOff(); return; }
+    state.view = 'working'; render();
+    var code = randCode();
+    var base = {
+      point: state.store ? state.store.point : '', store: state.store ? state.store.name : '',
+      no: person.no, name: person.name || '', code: code, clientTime: fmtDate(new Date()) + ' ' + fmtTime(new Date())
+    };
+    var result;
+    try {
+      if (state.loggedOut) throw new LoggedOut();
+      var r = await createPunchTO(person.no);
+      var pt = r.time || new Date();
+      result = { ok: true, backup: false, time: pt, timeSource: r.timeSource || '這台電腦', toNumber: r.toNumber, station: r.station, code: code, nth: r.count || state.nth,
+        pointRows: r.rows || null, hours: { state: 'loading' } };
+      (function (res) {
+        send({ type: 'punchLog', rec: Object.assign({}, base, { type: '正常', result: '成功', toGroupId: r.toNumber || '', punchTime: fmtDate(pt) + ' ' + fmtTime(pt) }) })
+          .then(function (lg) { applyDay(res, lg); });
+      })(result);
+      // 跟手動按「列印箱單」一樣，把這張打卡單的貼紙送去印（印不出來不影響打卡）
+      if (cfg.printSticker !== false) { result.print = { state: 'printing' }; printSticker(result, r.groupId, base); }
+    } catch (e) {
+      if (e && e.loggedOut) state.loggedOut = true;
+      var reason = e && e.loggedOut ? 'Point 已登出' : String((e && e.message) || e);
+      var lg = await send({ type: 'punchLog', rec: Object.assign({}, base, { type: '備援', result: '備援', note: reason }) });
+      var srv = lg && lg.ok && lg.data && lg.data.serverTime;
+      result = {
+        ok: true, backup: true, reason: reason, code: code, loggedOut: !!(e && e.loggedOut),
+        time: srv ? new Date(srv.replace(' ', 'T') + '+08:00') : new Date(),
+        timeSource: srv ? '雲端紀錄' : '這台電腦',
+        queued: !(lg && lg.ok)
+      };
+      applyDay(result, lg);
+    }
+    result.store = base.store;                                         // 成功畫面要顯示「在哪家店打的卡」
+    state.result = result;
+    state.view = 'done';
+    state.countdown = cfg.successStay ? 0 : (Number(cfg.successSeconds) || 20);          // successStay：設定留空＝一直顯示，按「完成」才關
+    render();
+  }
+
+  // Sheet 回傳的當日紀錄 → 工時；雲端連不上時退回用 Point 這家店自己的打卡單來算
+  function applyDay(result, lg) {
+    var here = state.store ? state.store.name : '';
+    if (lg && lg.ok && lg.data && Array.isArray(lg.data.day)) {
+      result.hours = { state: 'ok', recs: lg.data.day.map(function (x) { return { t: parseTw(x.t), store: x.store || '' }; }) };
+      result.businessDay = lg.data.businessDay || '';
+    } else if (result.pointRows && result.pointRows.length) {
+      result.hours = { state: 'local', recs: result.pointRows.map(function (x) { return { t: new Date(Number(x.ctime) * 1000), store: here }; }) };
+    } else {
+      result.hours = { state: 'none' };
+    }
+    if (state.result === result && state.view === 'done') updateDone();
+  }
+
+  // ───────── 名冊 ─────────
+  async function refreshList() {
+    state.listNote = ''; render();
+    await loadStore();
+    if (!state.store) { state.list = null; state.listNote = 'Point 尚未登入，而且這台電腦還沒有記住門市，請先登入 Point。'; render(); return; }
+    var r = await send({ type: 'punchGetList', point: state.store.point, name: state.store.name, ver: (HOST.uiVersion || '') + (HOST.uiSource ? '（' + HOST.uiSource + '）' : '') });
+    if (!r.ok && (r.stale || /重新整理頁面/.test(String(r.error || '')))) { state.stale = true; state.listNote = ''; if (state.view === 'pad') render(); return; }
+    if (r.ok) {
+      state.list = r.data;
+      if (!r.cached && r.data.serverTime) { var sv = parseTw(r.data.serverTime); if (sv) state.clockOff = sv.getTime() - Date.now(); }
+      if (r.data.store) setEnabled(r.data.store.enabled !== false);
+      if (r.data.settings) {
+        if (r.data.settings.dupMinutes) cfg.dupMinutes = r.data.settings.dupMinutes;
+        if (r.data.settings.successSeconds != null) { var ssec = Number(r.data.settings.successSeconds); cfg.successStay = ssec === 0; if (ssec > 0) cfg.successSeconds = ssec; }
+        cfg.printSticker = r.data.settings.printSticker !== false;        // Sheet「設定」可以關掉貼紙
+      }
+      state.listNote = r.cached ? '⚠️ 連不上雲端名冊，目前用的是 ' + fmtDate(new Date(r.cachedAt)) + ' ' + fmtTime(new Date(r.cachedAt)).slice(0, 5) + ' 的備份' : '';
+    } else {
+      state.list = null;
+      state.listNote = '⚠️ 讀不到名冊：' + r.error + '。還是可以輸入工號打卡，只是不會顯示姓名。';
+    }
+    if (state.view === 'pad') { render(); }
+  }
+
+  // ───────── 這家門市有沒有開放打卡 ─────────
+  // 由 Sheet 決定：「門市設定」的啟用欄（是／否），留空就看「設定」的「門市預設啟用」。
+  // 沒開放的門市不顯示打卡按鈕。結果會記在這台電腦 10 分鐘，所以 Sheet 改了之後最慢 10 分鐘生效。
+  var EN_KEY = 'spxPunchEnabled', EN_TTL = 10 * 60000, enNext = 0, enBusy = false;
+  var extStale = false;    // 擴充功能剛被重新載入、這個頁面還沒重新整理：按鈕留著，按了會提示「請重新整理頁面」
+  function fabShow() {
+    fab.style.display = state.view === 'closed' && (state.enabled === true || extStale) && !/\/seller-self/.test(location.pathname) ? '' : 'none';
+  }
+  function readEnCache() {
+    try {
+      var o = JSON.parse(localStorage.getItem(EN_KEY) || 'null');
+      return o && state.store && String(o.point) === String(state.store.point) ? o : null;
+    } catch (e) { return null; }
+  }
+  function setEnabled(v) {
+    state.enabled = !!v; state.enWhy = ''; enNext = Date.now() + EN_TTL;
+    try { if (state.store) localStorage.setItem(EN_KEY, JSON.stringify({ point: state.store.point, enabled: !!v, at: Date.now() })); } catch (e) {}
+    if (!v && (state.view === 'pad' || state.view === 'confirm')) showOff();
+    else if (v && state.view === 'off') open();
+    else fabShow();
+  }
+  function showOff() { clearInterval(state.closeTimer); state.view = 'off'; state.person = null; render(); }
+  function viewOff() {
+    var t = state.enWhy === 'store' ? ['讀不到現在是哪一家門市', '請確認 Point 已經登入、左上角有選到門市，<br>再按一次「🕒 上下班打卡」。']
+      : state.enWhy === 'net' ? ['目前連不上雲端', '暫時確認不到這家門市的打卡設定。<br>這個畫面會自己重試，連上之後會自動變成打卡畫面。']
+      : ['這家門市還沒開放打卡', '開放之後，這裡會自動變成打卡畫面，不用重新安裝。<br>有問題請找督導。'];
+    return header() + '<div class="bd center"><div class="cf-l">' + t[0] + '</div>' +
+      '<div class="stale-t">' + t[1] + '</div>' +
+      '<div class="row"><button class="btn gray" id="offx">關閉</button></div></div>';
+  }
+  // 同一時間只問一次；正在問的時候別人來問，就等同一個結果（以前第二個人會馬上拿到「沒開放」，剛載入時就會先跳出「還沒開放」）
+  var enP = null;
+  function checkEnabled(force) {
+    if (dead) return Promise.resolve();
+    if (!enP) enP = enCheck(force).catch(function () {}).then(function () { enP = null; });
+    return enP;
+  }
+  async function enCheck(force) {
+    enBusy = true; enNext = Date.now() + 60000;                       // 問不到的話一分鐘後再試
+    try {
+      await loadStore();
+      if (!state.store) { state.enabled = false; state.enWhy = 'store'; fabShow(); return; }
+      var c = readEnCache(), fresh = !!c && Date.now() - (c.at || 0) < EN_TTL;
+      if (c && !c.enabled && !fresh) c = null;                         // 舊的「沒開放」不算數（可能之後才開放），一定要重問
+      if (c && state.enabled !== !!c.enabled) {
+        state.enabled = !!c.enabled; state.enWhy = '';
+        if (state.enabled && state.view === 'off') open(); else fabShow();
+      }
+      if (!force && fresh) { enNext = (c.at || 0) + EN_TTL; return; }
+      var r = await send({ type: 'punchGetList', point: state.store.point, name: state.store.name, ver: (HOST.uiVersion || '') + (HOST.uiSource ? '（' + HOST.uiSource + '）' : '') });
+      if (dead) return;
+      extStale = !!(r && !r.ok && r.stale);
+      if (extStale) { fabShow(); return; }
+      if (r && r.ok && r.data && r.data.store) { state.list = r.data; setEnabled(r.data.store.enabled !== false); }
+      else if (state.enabled !== true) { state.enabled = false; state.enWhy = 'net'; if (state.view === 'off') render(); else fabShow(); }   // 問不到雲端：以前開放過就照常；從沒問到過 → 先不開放，畫面講是連不上
+    } finally { enBusy = false; }
+  }
+
+  function findByNo(no) {
+    var a = people();
+    for (var i = 0; i < a.length; i++) if (normNo(a[i].no) === no) return a[i];
+    return null;
+  }
+  function findByDigits(d) {     // 工號開頭不是 SPX 的夥伴：數字剛好只對到一個人就是他
+    var m = people().filter(function (p) { return noDigits(p.no) === d; });
+    return m.length === 1 ? m[0] : null;
+  }
+
+  function searchPeople(q) {
+    q = String(q || '').trim().toUpperCase();
+    if (!q || !state.list) return [];
+    var seen = {}, out = [];
+    people().forEach(function (p) {
+      if (seen[p.no]) return;
+      var hit = String(p.no).toUpperCase().indexOf(q) >= 0 || String(p.name || '').toUpperCase().indexOf(q) >= 0;
+      if (hit) { seen[p.no] = true; out.push(p); }
+    });
+    return out.slice(0, 40);
+  }
+
+  // ───────── 畫面 ─────────
+  var host = document.createElement('div');
+  host.id = 'store-punch-host';
+  host.style.cssText = 'all:initial;position:fixed;z-index:2147483600;top:0;left:0;';
+  var root = host.attachShadow({ mode: 'open' });
+  root.innerHTML = '<style>' + css() + '</style><button class="fab" id="fab">🕒 上下班打卡</button><div id="ov"></div>';
+  (document.body || document.documentElement).appendChild(host);
+  var ov = root.getElementById('ov'), fab = root.getElementById('fab');
+  fab.onclick = function () { open(); };
+  fab.style.display = 'none';                                         // 確認這家門市有開放之後才顯示
+
+  function open() {
+    if (dead) return;
+    if (extStale) { openPad(); return; }
+    if (state.enabled === false) { showOff(); checkEnabled(true); return; }
+    if (state.enabled == null) {
+      state.view = 'enwait'; render();
+      checkEnabled(true).then(function () { if (dead || state.view !== 'enwait') return; if (state.enabled) openPad(); else showOff(); });
+      return;
+    }
+    openPad();
+  }
+  function openPad() { state.stale = false; state.cross = null; state.x = null; state.staff = false; state.sreg = null; state.own = 'ok'; state.view = 'pad'; state.query = ''; state.digits = ''; state.showSearch = false; state.person = null; render(); refreshList(); checkUpdate(); }
+  // 雲端有比較新的打卡畫面 → 趁還沒開始輸入時換成新版（不用重新整理頁面）
+  function checkUpdate() {
+    send({ type: 'punchUiCheck', running: HOST.uiVersion || '' }).then(function (r) {
+      if (!r || !r.reload || dead || state.view !== 'pad' || state.digits || state.showSearch) return;
+      destroy(); HOST.reload(true);
+    });
+  }
+  function destroy() {
+    dead = true; state.view = 'closed';
+    clearInterval(state.closeTimer); clearInterval(tickTimer);
+    document.removeEventListener('keydown', onKey, true);
+    try { host.remove(); } catch (e) {}
+  }
+  function close() { clearInterval(state.closeTimer); state.cross = null; state.x = null; state.staff = false; state.sreg = null; state.view = 'closed'; render(); }
+  function finish() { state.cross = null; backToList(); }             // 打完一次卡就回到本區名單
+  function backToList() { clearInterval(state.closeTimer); state.x = null; state.staff = false; state.sreg = null; state.own = 'ok'; state.otherArea = false; state.view = 'pad'; state.person = null; state.query = ''; state.digits = ''; state.showSearch = false; render(); }
+
+  function header() {
+    var s = state.store;
+    return '<div class="hd"><div><div class="hd-t">🕒 上下班打卡</div><div class="hd-s">' +
+      esc(s ? s.name : '（門市未知）') + (state.loggedOut ? '　<span class="tag warn">Point 已登出・備援模式</span>' : '') + '</div></div>' +
+      '<div class="hd-r"><div class="clock" data-clock></div><button class="x" id="x" title="關閉">✕</button></div></div>';
+  }
+
+  function personBtn(p, extra) {
+    return '<button class="p" data-no="' + esc(p.no) + '"><span class="p-n">' + esc(p.name || p.no) + '</span>' +
+      '<span class="p-i">' + esc(p.no) + '</span>' +
+      (p.shift ? '<span class="p-s">' + esc(p.shift) + (p.on ? '　' + esc(p.on) + '–' + esc(p.off) : '') + '</span>' : '') +
+      (p.note ? '<span class="tag">' + esc(p.note) + '</span>' : '') + '</button>';
+  }
+
+  // 九宮格輸入工號
+  function padNo() { return padPre() + state.digits; }
+  function padDispHtml() {
+    var h = '<span class="pd-pre">' + esc(padPre()) + '</span>';
+    // 夥伴、區經理／店長都是 4～5 碼：5 格，最後一格可以不按
+    var min = padMin(), n = padMax();
+    for (var i = 0; i < n; i++) h += '<span class="pd-d' + (i < state.digits.length ? ' on' : '') + (i >= min ? ' opt' : '') + '">' + (i < state.digits.length ? esc(state.digits.charAt(i)) : '') + '</span>';
+    return h;
+  }
+  function padInfoHtml() {
+    if (state.staff) {
+      return state.digits.length < padMin() ? '<span class="pi-hint">請按數字輸入工號（' + esc(padPre()) + ' 後面的 ' + padMin() + '～' + padMax() + ' 碼）</span>'
+        : '<span class="pi-hint">' + esc(padNo()) + '　確認工號沒有按錯，再按「下一步」</span>';
+    }
+    if (state.digits.length < 4) return '<span class="pi-hint">請按數字輸入工號（SPX 後面的 4～5 碼）</span>';
+    var p = findByNo(padNo()) || findByDigits(state.digits);
+    if (p) return '<span class="pi-ok">' + esc(p.name) + '</span>';
+    if (!state.list) return '<span class="pi-hint">目前讀不到名冊，無法顯示姓名</span>';
+    if (noRoster()) return '<span class="pi-hint">' + esc(padNo()) + '　確認工號沒有按錯，再按「下一步」</span>';
+    return '<span class="pi-warn">名冊裡沒有 ' + esc(padNo()) + '，請確認沒有按錯</span>';
+  }
+  var SUG_MAX = 7;
+  function padMatches() {
+    var d = state.digits, a = people();
+    if (!d) return [];
+    return a.filter(function (p) { return noDigits(p.no).indexOf(d) === 0; })
+      .sort(function (x, y) { return normNo(x.no).length - normNo(y.no).length || (normNo(x.no) < normNo(y.no) ? -1 : 1); });
+  }
+  function padSugHtml() {
+    var d = state.digits;
+    if (state.staff) return '<div class="sg-t">區經理／店長打卡</div><div class="sg-e">請按自己工號 ' + esc(padPre()) + ' 後面的 ' + padMin() + '～' + padMax() + ' 碼，再按「下一步」。<br><br>第一次使用會請你登記姓名和身分，之後按工號就可以打卡。<br><br>夥伴（SPX 工號）請按上面的「回到夥伴打卡」。</div>';
+    if (!state.list) return '<div class="sg-t">符合的夥伴</div><div class="sg-e">目前讀不到名冊。<br>請直接按完工號再按「下一步」。</div>';
+    if (noRoster()) return '<div class="sg-t">輸入工號</div><div class="sg-e">請按自己的工號數字，再按「下一步」。<br><br>這台電腦不會列出夥伴名單，按完請再看一次工號有沒有按錯。</div>';
+    if (!d) return '<div class="sg-t">符合的夥伴</div><div class="sg-e">按數字後，這裡會列出工號開頭相同的夥伴。<br><br>看到自己的名字可以直接點。</div>';
+    var m = padMatches();
+    if (!m.length) return '<div class="sg-t">符合的夥伴</div><div class="sg-e">名冊裡沒有 SPX' + esc(d) + ' 開頭的工號。<br><br>新進夥伴請按完工號，再按「下一步」。' + (state.list && state.list.xArea && !state.cross ? '<br><br>別區來支援的夥伴，請按左下的「跨區支援」。' : '') + '</div>';
+    var h = '<div class="sg-t">符合的夥伴（' + m.length + ' 位）</div>';
+    h += m.slice(0, SUG_MAX).map(function (p) {
+      var no = normNo(p.no), pre = no.replace(/\d+$/, ''), rest = noDigits(no).slice(d.length);
+      return '<button class="sg" data-no="' + esc(no) + '"><span class="sg-n">' + esc(p.name || no) + '</span>' +
+        '<span class="sg-i">' + esc(pre) + '<b>' + esc(d) + '</b>' + esc(rest) + '</span></button>';
+    }).join('');
+    if (m.length > SUG_MAX) h += '<div class="sg-more">還有 ' + (m.length - SUG_MAX) + ' 位，請再多按一碼</div>';
+    return h;
+  }
+  function padUpdate() {
+    var sg = root.getElementById('sug'); if (sg) sg.innerHTML = padSugHtml();
+    var d = root.getElementById('disp'), i = root.getElementById('pinfo'), n = root.getElementById('next');
+    if (d) d.innerHTML = padDispHtml();
+    if (i) i.innerHTML = padInfoHtml();
+    if (n) n.disabled = state.digits.length < padMin();
+  }
+  function press(k) {
+    if (state.view !== 'pad') return;
+    if (k === 'C') state.digits = '';
+    else if (k === 'B') state.digits = state.digits.slice(0, -1);
+    else if (/^\d$/.test(k) && state.digits.length < padMax()) state.digits += k;
+    state.staffAt = Date.now();
+    padUpdate();
+  }
+  function goNext() {
+    if (state.view !== 'pad' || state.digits.length < padMin()) return;
+    if (state.staff) { staffNext(); return; }
+    var p = findByNo(padNo()) || findByDigits(state.digits), no = p ? normNo(p.no) : padNo();
+    choose({ no: no, name: p ? p.name : '', store: p ? p.store : '' });
+  }
+
+  function viewPad() {
+    if (state.stale) {
+      return header() + '<div class="bd center"><div class="cf-l">擴充功能剛更新過</div>' +
+        '<div class="stale-t">請先重新整理頁面，再按一次「🕒 上下班打卡」。<br>（Point 沒有登出，只是這個頁面要重新載入一次）</div>' +
+        '<div class="row"><button class="btn go" id="rld">🔄 重新整理頁面</button></div></div>';
+    }
+    var L = state.list;
+    var h = header() + '<div class="bd pad">';
+    if (state.listNote) h += '<div class="note">' + esc(state.listNote) + '</div>';
+    if (state.staff) h += '<div class="note xn">👔 區經理／店長打卡：請輸入 ' + esc(padPre()) + ' 工號　<button class="lnk" id="sfoff">回到夥伴打卡</button></div>';
+    if (state.cross) h += '<div class="note xn">🔁 跨區支援中：名單裡多了 <b>' + esc(state.cross.mgr) + '</b> 區經理的夥伴（本區夥伴照常）　<button class="lnk" id="xend">結束跨區支援</button></div>';
+    h += '<div class="pd-wrap"><div class="pd-left">';
+    h += '<div class="pd-disp' + (state.staff ? ' st' : '') + '" id="disp">' + padDispHtml() + '</div><div class="pd-info" id="pinfo">' + padInfoHtml() + '</div>';
+    h += '<div class="keys">' + ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', 'B'].map(function (k) {
+      return '<button class="k' + (k === 'C' || k === 'B' ? ' fn' : '') + '" data-k="' + k + '">' + (k === 'C' ? '清除' : k === 'B' ? '⌫' : k) + '</button>';
+    }).join('') + '</div>';
+    h += '<button class="btn go wide" id="next"' + (state.digits.length < padMin() ? ' disabled' : '') + '>下一步</button>';
+    // 「忘記工號」「跨區支援」「區經理／店長打卡」排在同一行（小螢幕多一行會擠出畫面）；後兩個做成按鈕的樣子，比較明顯
+    var al = !noRoster() && !state.staff, xl = L && L.xArea && !state.cross && !state.staff, ml = SF() && !state.cross && !state.staff;
+    if (al || xl || ml) h += '<div class="pd-alt big">' +
+      (al ? '<button class="lnk" id="alt">' + (state.showSearch ? '收起姓名查詢' : '忘記工號？用姓名查') + '</button>' : '') +
+      (xl ? '<button class="lnk pill" id="xopen" title="別區來支援的夥伴">🔁 跨區支援</button>' : '') +
+      (ml ? '<button class="lnk pill" id="sfon" title="' + esc(sfCfg().prefix) + ' 工號">👔 區經理／店長打卡</button>' : '') + '</div>';
+    h += '<div class="pd-ver">打卡畫面版本 ' + esc(HOST.uiVersion || '?') + (HOST.uiSource ? '（' + esc(HOST.uiSource) + '）' : '') + (L && L.area && L.area.mgr ? '・本區區經理 ' + esc(L.area.mgr) : '') + '</div>';
+    h += '</div><div class="pd-side" id="sug">' + padSugHtml() + '</div></div>';
+    if (state.showSearch && !state.staff) h += '<input class="q" id="q" placeholder="輸入姓名，例如 王小明" value="' + esc(state.query) + '" autocomplete="off"><div id="sr">' + searchHtml() + '</div>';
+    return h + '</div>';
+  }
+
+  function searchHtml() {
+    var q = state.query.trim(); if (!q) return '';
+    if (!state.list) return '<div class="empty">目前讀不到名冊，請直接用上面的數字鍵輸入工號。</div>';
+    var hits = searchPeople(q);
+    return hits.length ? '<div class="grid">' + hits.map(function (p) { return personBtn(p, true); }).join('') + '</div>'
+      : '<div class="empty">名冊裡找不到。請直接用上面的數字鍵輸入工號。</div>';
+  }
+
+  function viewConfirm() {
+    var p = state.person;
+    var label = state.nth ? (state.nth % 2 === 1 ? '上班打卡' : '下班打卡') + '（今天第 ' + state.nth + ' 次）' : '';
+    if (state.day && state.day.length % 2 === 1) {
+      var lastOn = parseTw(state.day[state.day.length - 1].t);
+      if (lastOn) label += '・上班 ' + hm(lastOn);
+    }
+    return header() + '<div class="bd center">' +
+      '<div class="cf-l">確認是你本人嗎？</div>' +
+      '<div class="cf-n">' + esc(p.name || p.no) + '</div><div class="cf-i">' + esc([p.name ? p.no : '', p.staff || ''].filter(function (x) { return !!x; }).join('・')) + '</div>' +
+      (state.store && state.store.name ? '<div class="cf-st">📍 ' + esc(state.store.name) + '</div>' : '') +
+      (p.staff && !p.name ? '<div class="warnbox">目前連不上雲端，查不到登記的姓名。這次先用工號打卡；按錯了請按「重新輸入」。</div>' : '') +
+      (!p.name && !p.staff && state.list ? (noRoster() ? '<div class="warnbox">請再看一次工號有沒有按錯。按錯了請按「重新輸入」。</div>' : '<div class="warnbox">名冊裡沒有這個工號。新進夥伴可以繼續打卡；如果是按錯，請按「重新輸入」。</div>') : '') +
+      (label ? '<div class="cf-k">' + esc(label) + '</div>' : '') +
+      (state.dup ? '<div class="warnbox">⚠️ 你在 ' + state.dup.minutes + ' 分鐘前才打過卡。<br>短時間內重複打卡會被公司列為異常，確定還要再打一次嗎？</div>' : '') +
+      (state.loggedOut ? '<div class="warnbox">Point 目前是登出狀態，這次會記成「備援打卡」，請同時通知店長重新登入 Point。</div>' : '') +
+      (state.otherArea || xIsGuest(p.no) ? '<div class="warnbox">🔁 別區來支援的夥伴，這次打卡會標成「跨區支援」。</div>' : '') +
+      '<div class="row"><button class="btn gray" id="back">← 重新輸入</button>' +
+      '<button class="btn ' + (state.dup ? 'amber' : 'go') + '" id="go"' + (state.own !== 'ok' ? ' disabled' : '') + '>' + (state.own !== 'ok' ? '確認中…' : (state.dup ? '仍然要打卡' : '✔ 確認打卡')) + '</button></div></div>';
+  }
+
+  // ───────── 貼紙 ─────────
+  // 用 Point 自己的列印功能（手動按「列印箱單」走的那一套：依這台電腦的印表機設定送給列印程式 Turtle）。
+  // 找法是看形狀不看編號，Point 改版後編號變了也找得到。
+  var printMod;
+  function pointPrintModule() {
+    if (printMod) return printMod;
+    try {
+      Object.keys(window).filter(function (k) { return /^webpackChunk/.test(k); }).some(function (k) {
+        var req = null;
+        try { window[k].push([[typeof Symbol === 'function' ? Symbol('punch') : 'punch_' + k], {}, function (q) { req = q; }]); } catch (e) {}
+        var cache = req && req.c;
+        if (!cache) return false;
+        for (var id in cache) {
+          try {
+            var d = cache[id] && cache[id].exports && cache[id].exports.default;
+            if (d && typeof d.printToLabelPDF === 'function') { printMod = d; return true; }
+          } catch (e) {}
+        }
+        return false;
+      });
+    } catch (e) {}
+    return printMod || null;
+  }
+  function withTimeout(p, ms, msg) {
+    return Promise.race([p, new Promise(function (res, rej) { setTimeout(function () { rej(new Error(msg)); }, ms); })]);
+  }
+  async function printSticker(result, groupId, base) {
+    try {
+      if (!groupId) throw new Error('Point 沒有回傳打卡單的群組編號');
+      var r = await sp('/point/sorting/box_to/transport_group/print', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to_group_id: groupId })
+      });
+      if (!r.j || r.j.retcode !== 0) throw new Error('Point 沒有給標籤：' + ((r.j && r.j.message) || '未知原因'));
+      var list = (r.j.data && r.j.data.success_list) || [];
+      if (!list.length) throw new Error('Point 沒有給標籤');
+      var P = pointPrintModule();
+      if (!P) throw new Error(/備用/.test(String(HOST.uiSource || '')) ? '備用模式不能列印' : '找不到 Point 的列印功能');
+      for (var i = 0; i < list.length; i++) {
+        var it = list[i], url = /^https?:/.test(String(it.url)) ? it.url : location.origin + it.url;
+        var pr = await withTimeout(P.printToLabelPDF({ width: it.width, height: it.height, template_unique_key: it.template_unique_key, url: url }), 20000, '列印程式沒有回應');
+        if (!pr || pr.retcode !== 0) throw new Error((pr && pr.message) || '列印程式回報失敗');
+      }
+      result.print = { state: 'ok' };
+    } catch (e) {
+      var why = e && e.loggedOut ? 'Point 已登出' : String((e && e.message) || e).slice(0, 120);
+      // 畫面上用看得懂的說法；Sheet 裡記原本的訊息
+      result.print = { state: 'failed', error: /turtle|health check/i.test(why) ? '這台電腦的列印程式沒有開啟' : why };
+      // 記到 Sheet「打卡紀錄」（類型：貼紙失敗），方便督導看是哪家店、什麼原因
+      send({ type: 'punchLog', rec: Object.assign({}, base, { type: '貼紙失敗', result: '失敗', toGroupId: result.toNumber || '', note: why }) });
+    }
+    if (state.result === result && state.view === 'done') updateDone();
+  }
+  function printHtml(r) {
+    var P = r.print; if (!P || r.backup) return '';
+    if (P.state === 'failed') return '<div class="dn-warn">貼紙沒有印出來（' + esc(P.error) + '）。打卡已經成功，不用重打。</div>';
+    return '';
+  }
+
+  // ───────── 多段班出勤 ─────────
+  // 下班成功畫面上的按鈕。時間和門市先照今天的打卡帶入，夥伴補上每一段負責的門市後送出，
+  // 存到 Sheet「多段班出勤」，督導在 Apollo 助手的「多段班建檔」按匯入就能接著建檔。
+  function storeNames() {
+    var L = state.list || {}, out = (L.stores || []).slice();
+    if (!out.length) (L.all || []).forEach(function (p) { if (p.store && out.indexOf(p.store) < 0) out.push(p.store); });
+    return out;
+  }
+  function canMulti(r) { return !!r && !(state.person && state.person.staff) && doneLabel(r) === '下班' && !!(state.list && state.list.settings && state.list.settings.multi); }   // 「設定」的「多段班出勤」填「是」才出現
+  function doneBtnsHtml(r) {
+    return canMulti(r) ? '<button class="lnk" id="mul">多段班夥伴：填寫今日出勤</button>' : '';
+  }
+  function openMulti() {
+    var r = state.result; if (!r) return;
+    clearInterval(state.closeTimer);
+    var segs = [];
+    if (r.hours && (r.hours.state === 'ok' || r.hours.state === 'local')) {
+      calcDay(r.hours.recs).segs.forEach(function (s) {
+        if (!s.off) return;
+        var st = [];
+        [s.on.store, s.off.store].forEach(function (n) { if (n && st.indexOf(n) < 0) st.push(n); });
+        segs.push({ s: hm(s.on.t), e: hm(s.off.t), stores: st });
+      });
+    }
+    if (!segs.length) segs.push({ s: '', e: '', stores: [] });
+    state.multi = { segs: segs, pick: -1, q: '', sending: false, error: '', sent: null, date: r.businessDay || fmtDate(businessDayStart(r.time || new Date())) };
+    state.view = 'multi'; render();
+  }
+  function multiSummary(segs) {
+    return segs.map(function (x) { return x.s + '-' + x.e + '　' + x.stores.map(shortStore).join('、'); }).join('\n');
+  }
+  function pickerOptsHtml(i) {
+    var M = state.multi, q = M.q.trim(), chosen = M.segs[i].stores;
+    var list = storeNames().filter(function (n) { return chosen.indexOf(n) < 0 && (!q || n.indexOf(q) >= 0); });
+    if (!list.length) return '<div class="empty">' + (storeNames().length ? '找不到符合的門市。' : '目前讀不到門市清單。') + '</div>';
+    return list.slice(0, 24).map(function (n) { return '<button class="mu-opt" data-n="' + esc(n) + '">' + esc(shortStore(n)) + '</button>'; }).join('') +
+      (list.length > 24 ? '<div class="empty">還有 ' + (list.length - 24) + ' 家，請多打幾個字。</div>' : '');
+  }
+  function viewMulti() {
+    var M = state.multi, p = state.person || {}, h = header() + '<div class="bd mu">';
+    if (M.sent) {
+      return h + '<div class="mu-ok">' + (M.sent.queued ? '📥 已暫存，稍後自動送出' : '✅ 今日出勤已送出') + '</div>' +
+        '<div class="mu-p">' + esc(p.name || '') + '　' + esc(p.no || '') + '　' + esc(M.date) + '</div>' +
+        '<div class="mu-sum">' + esc(multiSummary(M.segs)) + '</div>' +
+        '<div class="mu-h">' + (M.sent.queued ? '目前連不上雲端，資料先存在這台電腦，網路恢復後會自動送出。' : '督導會依這份資料建檔。') + '內容有錯可以再打開填一次，會蓋掉舊的。</div>' +
+        '<div class="row"><button class="btn go" id="mu-fin">完成</button></div></div>';
+    }
+    h += '<div class="mu-t">今日出勤（多段班）</div>' +
+      '<div class="mu-p">' + esc(p.name || '') + '　' + esc(p.no || '') + '　' + esc(M.date) + (p.store ? '　主要門市：' + esc(shortStore(p.store)) : '') + '</div>' +
+      '<div class="mu-h">時間和門市已經照今天的打卡帶入。請補上每一段負責的門市，確認沒問題再送出。</div>';
+    M.segs.forEach(function (sg, i) {
+      h += '<div class="mu-seg"><div class="mu-n">第 ' + (i + 1) + ' 段</div>' +
+        '<input type="time" class="mu-time" data-i="' + i + '" data-k="s" value="' + esc(sg.s) + '"><span class="mu-to">～</span>' +
+        '<input type="time" class="mu-time" data-i="' + i + '" data-k="e" value="' + esc(sg.e) + '">' +
+        '<div class="mu-st">' + sg.stores.map(function (n, j) {
+          return '<span class="mu-chip">' + esc(shortStore(n)) + '<button class="mu-x" data-i="' + i + '" data-j="' + j + '" title="移除">✕</button></span>';
+        }).join('') + (sg.stores.length < 4 ? '<button class="mu-add" data-i="' + i + '">＋ 加門市</button>' : '') + '</div>' +
+        (M.segs.length > 1 ? '<button class="mu-del" data-i="' + i + '" title="刪除這一段">🗑</button>' : '') + '</div>';
+      if (M.pick === i) {
+        h += '<div class="mu-pick"><input class="q" id="mu-q" placeholder="打門市名稱的幾個字，例如 建國" value="' + esc(M.q) + '" autocomplete="off">' +
+          '<div class="mu-opts" id="mu-opts">' + pickerOptsHtml(i) + '</div></div>';
+      }
+    });
+    if (M.segs.length < 6) h += '<div><button class="lnk" id="mu-new">＋ 新增一段</button></div>';
+    if (M.error) h += '<div class="warnbox">' + esc(M.error) + '</div>';
+    h += '<div class="row"><button class="btn gray" id="mu-back">← 不填了</button>' +
+      '<button class="btn go" id="mu-send"' + (M.sending ? ' disabled' : '') + '>' + (M.sending ? '送出中…' : '✔ 送出今日出勤') + '</button></div></div>';
+    return h;
+  }
+  function syncMultiTimes() {
+    var M = state.multi; if (!M) return;
+    root.querySelectorAll('.mu-time').forEach(function (el) {
+      var sg = M.segs[+el.getAttribute('data-i')]; if (sg) sg[el.getAttribute('data-k')] = el.value || '';
+    });
+  }
+  function bindMulti() {
+    var M = state.multi; if (!M || state.view !== 'multi') return;
+    function redraw() { syncMultiTimes(); render(); }
+    root.querySelectorAll('.mu-time').forEach(function (el) { el.onchange = syncMultiTimes; });
+    root.querySelectorAll('.mu-x').forEach(function (b) { b.onclick = function () { syncMultiTimes(); M.segs[+b.getAttribute('data-i')].stores.splice(+b.getAttribute('data-j'), 1); render(); }; });
+    root.querySelectorAll('.mu-add').forEach(function (b) {
+      b.onclick = function () { var i = +b.getAttribute('data-i'); syncMultiTimes(); M.pick = M.pick === i ? -1 : i; M.q = ''; render(); var q = root.getElementById('mu-q'); if (q) q.focus(); };
+    });
+    root.querySelectorAll('.mu-del').forEach(function (b) { b.onclick = function () { syncMultiTimes(); M.segs.splice(+b.getAttribute('data-i'), 1); M.pick = -1; render(); }; });
+    var q = root.getElementById('mu-q'), opts = root.getElementById('mu-opts');
+    if (q) q.oninput = function () { M.q = q.value; if (opts) opts.innerHTML = pickerOptsHtml(M.pick); };
+    if (opts) opts.onclick = function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button.mu-opt') : null;
+      if (!b || M.pick < 0) return;
+      syncMultiTimes(); M.segs[M.pick].stores.push(b.getAttribute('data-n')); M.pick = -1; M.q = ''; render();
+    };
+    var nw = root.getElementById('mu-new'); if (nw) nw.onclick = function () { syncMultiTimes(); M.segs.push({ s: '', e: '', stores: [] }); render(); };
+    var back = root.getElementById('mu-back'); if (back) back.onclick = function () { state.view = 'done'; render(); };
+    var fin = root.getElementById('mu-fin'); if (fin) fin.onclick = finish;
+    var go = root.getElementById('mu-send'); if (go) go.onclick = sendMulti;
+  }
+  async function sendMulti() {
+    var M = state.multi, p = state.person;
+    if (!M || M.sending || !p) return;
+    syncMultiTimes();
+    var bad = '';
+    M.segs.forEach(function (sg, i) {
+      if (bad) return;
+      if (!/^\d\d:\d\d$/.test(sg.s) || !/^\d\d:\d\d$/.test(sg.e)) bad = '第 ' + (i + 1) + ' 段的時間還沒填完整。';
+      else if (sg.s === sg.e) bad = '第 ' + (i + 1) + ' 段的開始和結束時間一樣。';
+      else if (!sg.stores.length) bad = '第 ' + (i + 1) + ' 段還沒選門市。';
+    });
+    if (bad) { M.error = bad; render(); return; }
+    M.sending = true; M.error = ''; M.pick = -1; render();
+    var now = new Date();
+    var lg = await send({ type: 'punchLog', rec: {
+      type: '多段班出勤', result: '送出', point: state.store ? state.store.point : '', store: state.store ? state.store.name : '',
+      no: p.no, name: p.name || '', home: p.store || '', code: '', clientTime: fmtDate(now) + ' ' + fmtTime(now),
+      multi: M.segs.map(function (x) { return { s: x.s, e: x.e, stores: x.stores.slice() }; }), note: multiSummary(M.segs).replace(/\n/g, '｜')
+    } });
+    M.sending = false;
+    if (lg && lg.ok && lg.data && lg.data.multiSaved) M.sent = { queued: false };
+    else if (lg && lg.queued && /連不上|網路|Failed to fetch|abort/i.test(String(lg.error || ''))) M.sent = { queued: true };
+    else M.error = '送出失敗：' + String((lg && lg.error) || '請再試一次');
+    render();
+  }
+
+  function doneLabel(r) {
+    if (r.hours && (r.hours.state === 'ok' || r.hours.state === 'local')) { var c = calcDay(r.hours.recs); if (c.count) return c.open ? '上班' : '下班'; }
+    return !r.backup && r.nth ? (r.nth % 2 === 1 ? '上班' : '下班') : '';
+  }
+  function doneTopHtml(r) { return r.backup ? '⚠ 備援打卡' : '✓ 打卡成功'; }
+  function doneDate(r) {
+    var m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(String(r.businessDay || ''));
+    if (m) return (+m[2]) + '/' + (+m[3]);
+    var t = tw(businessDayStart(r.time || new Date()));        // 凌晨 4 點前算前一天
+    return (t.getMonth() + 1) + '/' + t.getDate();
+  }
+  function hoursHtml(r) {
+    var H = r.hours || { state: 'none' };
+    function two(a, b) { return '<div class="dn-two"><div><span>到店上班</span><b>' + a + '</b></div><div><span>離店下班</span><b>' + b + '</b></div></div>'; }
+    if (H.state === 'loading') return two('…', '…');
+    if (H.state === 'none') {                                     // 連不上雲端：只知道這一次的時間
+      var isOff = !r.backup && r.nth && r.nth % 2 === 0;
+      return two(isOff ? '—' : hm(r.time), isOff ? hm(r.time) : '—') + '<div class="dn-note">連不上雲端，這次無法顯示總計</div>';
+    }
+    var c = calcDay(H.recs), here = state.store ? state.store.name : '';
+    if (!c.count) return '';
+    var multiStore = H.recs.some(function (x) { return x.store && here && x.store !== here; });
+    var h = '';
+    if (c.segs.length === 1 && !multiStore) {
+      h += two(hm(c.segs[0].on.t), c.segs[0].off ? hm(c.segs[0].off.t) : '—');
+    } else {
+      // 多段或跨門市：每一段一行，跨門市時在右邊標門市
+      h += '<div class="dn-list">' + c.segs.map(function (s) {
+        var st = [];
+        if (multiStore) [s.on.store, s.off && s.off.store].forEach(function (n) { n = shortStore(n); if (n && st.indexOf(n) < 0) st.push(n); });
+        return '<div class="dn-row"><b>' + hm(s.on.t) + ' → ' + (s.off ? hm(s.off.t) : '—') + '</b><span>' + esc(st.join('、')) + '</span></div>';
+      }).join('') + '</div>';
+    }
+    if (c.segs.some(function (s) { return !!s.off; })) h += '<div class="dn-total"><span>總計</span><b>' + fmtDur(c.total) + '</b></div>';
+    if (H.state === 'local') h += '<div class="dn-note">只算這家店的打卡</div>';
+    return h;
+  }
+  function updateDone() {
+    var r = state.result; if (!r) return;
+    var t = root.getElementById('dtop'), h = root.getElementById('hrs'), dd = root.getElementById('ddate');
+    if (t) t.innerHTML = doneTopHtml(r);
+    if (dd) dd.textContent = doneDate(r);
+    if (h) h.innerHTML = hoursHtml(r);
+    var pt = root.getElementById('prt'); if (pt) pt.innerHTML = printHtml(r);
+    var db = root.getElementById('dbtn');
+    if (db && !!root.getElementById('mul') !== canMulti(r)) { db.innerHTML = doneBtnsHtml(r); bind(); }   // 工時算出來是下班 → 補上多段班連結
+  }
+
+  function viewDone() {
+    var r = state.result, p = state.person;
+    return '<div class="card done ' + (r.backup ? 'bk' : 'ok') + '">' +
+      '<div class="dn-hd"><div class="dn-st" id="dtop">' + doneTopHtml(r) + '</div>' +
+        '<div class="dn-name">' + esc(p.name || p.no) + '</div><div class="dn-date"><span id="ddate">' + doneDate(r) + '</span>' + (r.store ? '　' + esc(r.store) : '') + '</div></div>' +
+      '<div class="dn-bd"><div id="hrs">' + hoursHtml(r) + '</div>' +
+        (r.backup ? '<div class="dn-warn">Point 沒有建到打卡單（' + esc(r.reason) + '）。' + (r.loggedOut ? '請通知店長重新登入 Point，' : '請通知店長或督導，') + '這筆要另外在 Apollo 補打卡。' +
+          (r.queued ? '目前連不上雲端，紀錄先存在這台電腦，稍後自動上傳。' : '') + '</div>' : '') +
+        '<div id="prt">' + printHtml(r) + '</div>' +
+        '<button class="btn dn-fin" id="fin">完成' + (cfg.successStay ? '' : '（<span id="cd">' + state.countdown + '</span>）') + '</button>' +
+        '<div class="dn-more" id="dbtn">' + doneBtnsHtml(r) + '</div></div></div>';
+  }
+
+  // ───────── 跨區支援 ─────────
+  // 名單只有「這家店的區經理」底下的夥伴。別區來支援的夥伴：按「跨區支援」→ 輸入密碼 → 勾選轄區（區經理，最多 3 區）→ 名單換成這幾區的。
+  // 密碼只留在這個畫面的記憶體裡，送出去的是加了時間的雜湊值。打完一次卡、或 3 分鐘沒動作，就回到本區名單。
+  // ───────── 區經理／店長打卡（SPTTW 工號） ─────────
+  // 公司名單上沒有他們的工號：第一次使用在這裡登記姓名和身分（存在雲端的「主管名單」），之後按工號就認得。
+  async function staffCall(q) {
+    var r = await send({ type: 'punchGetDay', no: '@m|' + q });
+    if (!r || !r.ok || !r.data || !r.data.m) return { ok: false, net: true };
+    return r.data.m;
+  }
+  function staffOn() { state.staff = true; state.staffAt = Date.now(); state.cross = null; state.digits = ''; state.query = ''; state.showSearch = false; render(); }
+  function staffOff() { state.staff = false; state.sreg = null; state.digits = ''; state.view = 'pad'; render(); }
+  function staffPad() { state.sreg = null; state.person = null; state.own = 'ok'; state.digits = ''; state.staff = true; state.staffAt = Date.now(); state.view = 'pad'; render(); }
+  async function staffNext() {
+    var no = padNo();
+    state.view = 'swait'; render();
+    var r = await staffCall('who|' + no);
+    if (state.view !== 'swait') return;
+    if (r.ok && r.found) { choose({ no: no, name: r.name || '', store: '', staff: r.role || '主管' }); return; }
+    if (r.ok) {
+      state.sreg = { no: no, name: '', role: '', error: '', busy: false }; state.view = 'sreg'; render();
+      var i = root.getElementById('sgn'); if (i) i.focus();
+      return;
+    }
+    if (r.net) { choose({ no: no, name: '', store: '', staff: '主管' }); return; }      // 連不上雲端：不擋打卡，姓名之後由雲端補
+    state.listNote = r.error || '這個工號不能用'; staffPad();
+  }
+  async function staffRegister() {
+    var G = state.sreg; if (!G || G.busy) return;
+    var i = root.getElementById('sgn'); if (i) G.name = String(i.value || '');
+    var name = G.name.replace(/[|\s]+/g, ' ').trim();
+    var again = function () { render(); var j = root.getElementById('sgn'); if (j && !name) j.focus(); };
+    if (name.length < 2) { G.error = '請輸入姓名'; name = ''; again(); return; }
+    if (!G.role) { G.error = '請選擇身分：' + sfCfg().roles.join(' 或 '); again(); return; }
+    G.busy = true; G.error = ''; render();
+    var st = state.store || {};
+    var r = await staffCall('reg|' + (st.point || 0) + '|' + G.no + '|' + G.role + '|' + String(st.name || '').replace(/\|/g, ' ') + '|' + name);
+    if (state.sreg !== G || state.view !== 'sreg') return;
+    G.busy = false;
+    if (!r.ok) { G.error = r.net ? '連不上雲端，請稍後再試' : (r.error || '登記失敗，請再試一次'); render(); return; }
+    state.sreg = null;
+    choose({ no: G.no, name: r.name || name, store: '', staff: r.role || G.role });
+  }
+  function viewSReg() {
+    var G = state.sreg || {};
+    return header() + '<div class="bd center"><div class="cf-l">第一次使用，請先登記</div>' +
+      '<div class="cf-i">' + esc(G.no || '') + '</div>' +
+      '<div class="stale-t sgt">登記一次就好，下次按工號就可以直接打卡。</div>' +
+      '<input class="q sgn" id="sgn" placeholder="請輸入姓名" maxlength="20" autocomplete="off" value="' + esc(G.name || '') + '">' +
+      '<div class="sgr">' + sfCfg().roles.map(function (x) { return '<button class="sgb' + (G.role === x ? ' on' : '') + '" data-role="' + esc(x) + '">' + esc(x) + '</button>'; }).join('') + '</div>' +
+      (G.error ? '<div class="warnbox">' + esc(G.error) + '</div>' : '') +
+      '<div class="row"><button class="btn gray" id="sgback">← 重新輸入</button>' +
+      '<button class="btn go" id="sgok"' + (G.busy ? ' disabled' : '') + '>' + (G.busy ? '登記中…' : '登記並繼續') + '</button></div></div>';
+  }
+  function bindStaff() {
+    var on = root.getElementById('sfon'); if (on) on.onclick = staffOn;
+    var off = root.getElementById('sfoff'); if (off) off.onclick = staffOff;
+    var sb = root.getElementById('sgback'); if (sb) sb.onclick = staffPad;
+    var so = root.getElementById('sgok'); if (so) so.onclick = staffRegister;
+    var sn = root.getElementById('sgn');
+    if (sn) {
+      sn.oninput = function () { if (state.sreg) state.sreg.name = String(sn.value || ''); };
+      sn.onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); staffRegister(); } };
+    }
+    root.querySelectorAll('button.sgb').forEach(function (b) {
+      b.onclick = function () { var G = state.sreg; if (!G || G.busy) return; G.role = b.getAttribute('data-role'); G.error = ''; render(); };
+    });
+  }
+
+  async function xCall(pass, mgr) {
+    var ts = Date.now() + (state.clockOff || 0), h;
+    try { h = await sha256Hex(ts + '|' + pass); } catch (e) { return { ok: false, error: '這個瀏覽器不支援，請更新 Chrome' }; }
+    var r = await send({ type: 'punchGetDay', no: '@x|' + (state.store ? state.store.point : 0) + '|' + ts + '|' + h + (mgr ? '|' + mgr : '') });
+    if (!r.ok || !r.data) return { ok: false, error: '連不上雲端，請稍後再試' };
+    return r.data.x || { ok: false, error: '雲端還沒有跨區支援的功能' };
+  }
+  function openX() {
+    state.x = { pass: '', groups: null, areas: {}, byCounty: {}, regions: [], region: '', county: '', all: null, q: '', picks: [], max: 3, error: '', busy: false }; state.view = 'xpass'; render();
+    var i = root.getElementById('xp'); if (i) i.focus();
+  }
+  function endX() { state.cross = null; backToList(); }
+  async function xSubmitPass() {
+    var X = state.x, i = root.getElementById('xp'); if (!X || X.busy || !i) return;
+    var pass = String(i.value || ''); if (!pass) return;
+    X.busy = true; X.error = ''; render();
+    var r = await xCall(pass, '');
+    if (state.x !== X || state.view !== 'xpass') return;
+    X.busy = false;
+    if (!r.ok || !r.groups || !r.groups.length) {
+      X.error = r.error || '目前沒有可以選的區經理'; render();
+      var j = root.getElementById('xp'); if (j) j.focus();
+      return;
+    }
+    X.pass = pass; X.groups = r.groups; X.areas = r.areas && typeof r.areas === 'object' ? r.areas : {}; X.byCounty = r.byCounty && typeof r.byCounty === 'object' ? r.byCounty : {};
+    X.regions = Array.isArray(r.regions) ? r.regions : []; X.all = null; X.q = ''; X.picks = []; xDefaultCounty();
+    X.max = Number(r.max) > 0 ? Math.floor(Number(r.max)) : 3;
+    state.view = 'xmgr'; render();
+    var f = root.getElementById('xf'); if (f) f.focus();
+  }
+  // 區經理全部列在同一頁（不用先認區主管），照字母排；人多的時候用上面的字母鍵或打字縮小範圍。
+  function xAll() {
+    var X = state.x || {};
+    if (X.all) return X.all;
+    var seen = {}, out = [];
+    (X.groups || []).forEach(function (g) { (g.mgrs || []).forEach(function (m) { m = String(m); if (m && !seen[m]) { seen[m] = true; out.push(m); } }); });
+    out.sort(function (p, q) { var s = p.toLowerCase(), t = q.toLowerCase(); return s < t ? -1 : (s > t ? 1 : 0); });
+    X.all = out;
+    return out;
+  }
+  // 這位區經理的門市在哪些地區（門市多的在前面）；顯示只放前 3 個，找人的時候全部都比對
+  function xAreas(m) { var X = state.x || {}, a = X.areas && X.areas[m]; return Array.isArray(a) ? a.map(String) : []; }
+  function xCounties(m) { var X = state.x || {}, b = X.byCounty && X.byCounty[m]; return b && typeof b === 'object' ? b : {}; }
+  function xInCounty(m, c) { return Object.prototype.hasOwnProperty.call(xCounties(m), c); }
+  function xCountyMgrs(c) { return xAll().filter(function (m) { return xInCounty(m, c); }); }
+  // 北部／中部／南部…，每一區底下有區經理的縣市
+  function xRegions() {
+    var X = state.x || {};
+    return (X.regions || []).map(function (r) {
+      return { name: String(r.name), counties: (r.counties || []).map(String).filter(function (c) { return xCountyMgrs(c).length > 0; }) };
+    }).filter(function (r) { return r.counties.length > 0; });
+  }
+  function xUseTabs() { var n = 0; xRegions().forEach(function (r) { n += r.counties.length; }); return n > 1; }   // 只有一個縣市就不用分
+  function xWords() { var X = state.x || {}; return String(X.q || '').toLowerCase().split(/\s+/).filter(function (w) { return !!w; }); }
+  // 一開始先停在這家店自己的縣市（來支援的多半是附近的）；找不到就第一個
+  function xDefaultCounty() {
+    var X = state.x; if (!X) return;
+    var rs = xRegions(), own = state.list && state.list.area && state.list.area.mgr, pick = '';
+    if (own) pick = Object.keys(xCounties(own))[0] || '';
+    var hit = rs.filter(function (r) { return r.counties.indexOf(pick) >= 0; })[0];
+    if (!hit) { hit = rs[0]; pick = hit ? hit.counties[0] : ''; }
+    X.region = hit ? hit.name : ''; X.county = pick;
+  }
+  function xAreaTextAll(m) { var a = xAreas(m); return a.length ? '（' + a.slice(0, 3).join('、') + (a.length > 3 ? '…' : '') + '）' : ''; }
+  function xAreaText(m) {
+    var X = state.x || {}, a = xAreas(m);
+    if (!xWords().length && xUseTabs() && X.county && xInCounty(m, X.county)) a = (xCounties(m)[X.county] || []).map(String);   // 看某個縣市的時候，只列他在這個縣市的地區
+    return a.length ? '（' + a.slice(0, 3).join('、') + (a.length > 3 ? '…' : '') + '）' : '';
+  }
+  function xShown() {
+    var X = state.x || {}, words = xWords();
+    if (!words.length) return xUseTabs() ? (X.county ? xCountyMgrs(X.county) : []) : xAll();
+    return xAll().filter(function (m) {                                // 打字找人：全台一起找，名字、地區、縣市都比對
+      var s = (m + ' ' + xAreas(m).join(' ') + ' ' + Object.keys(xCounties(m)).join(' ')).toLowerCase();
+      return words.every(function (w) { return s.indexOf(w) >= 0; });
+    });
+  }
+  function xTabsHtml() {
+    var X = state.x || {}, rs = xRegions(), cur = rs.filter(function (r) { return r.name === X.region; })[0];
+    var h = '<div class="xrg">' + rs.map(function (r) {
+      return '<button class="xrb' + (r.name === X.region ? ' on' : '') + '" data-xr="' + esc(r.name) + '">' + esc(r.name) + '</button>';
+    }).join('') + '</div>';
+    if (cur) h += '<div class="xls">' + cur.counties.map(function (c) {
+      return '<button class="xl' + (c === X.county ? ' on' : '') + '" data-xc="' + esc(c) + '">' + esc(c) + '（' + xCountyMgrs(c).length + ' 區）</button>';
+    }).join('') + '</div>';
+    return h;
+  }
+  function xGridHtml() {
+    var X = state.x || {}, picks = X.picks || [], full = picks.length >= (X.max || 3), list = xShown();
+    if (!list.length) return '<div class="xnone">' + (xWords().length ? '沒有符合的區經理，請換幾個字，或把字清掉用上面的縣市找。' : '請先點上面的縣市。') + '</div>';
+    return list.map(function (m) {
+      var on = picks.indexOf(m) >= 0;
+      return '<button class="xr' + (on ? ' on' : '') + '" data-xm="' + esc(m) + '"' + (X.busy || (full && !on) ? ' disabled' : '') + '>' +
+        '<span class="xck">' + (on ? '✓' : '') + '</span><span class="xr-n">' + esc(m) + '</span><span class="xr-a">' + esc(xAreaText(m)) + '</span></button>';
+    }).join('');
+  }
+  // 只重畫縣市鍵和名單（打字的時候不能整頁重畫，游標會跑掉）
+  function xRefresh() {
+    var g = root.getElementById('xg'), t = root.getElementById('xtabs');
+    if (t) { t.innerHTML = xTabsHtml(); t.className = 'xtabs' + (xWords().length ? ' dim' : ''); }
+    if (g) { g.innerHTML = xGridHtml(); g.scrollTop = 0; }
+    bindXList();
+  }
+  // 勾／取消一位區經理（最多 X.max 位）。勾了一位之後把打的字清掉（縣市留著），方便找下一區；取消的時候清單留在原來的位置。
+  function xToggle(mgr) {
+    var X = state.x; if (!X || X.busy) return;
+    var i = X.picks.indexOf(mgr), added = false;
+    if (i >= 0) X.picks.splice(i, 1);
+    else if (X.picks.length < X.max) { X.picks.push(mgr); added = true; }
+    else return;
+    X.error = '';
+    var g = root.getElementById('xg'), top = g && !added ? g.scrollTop : 0;
+    if (added) X.q = '';
+    render();
+    g = root.getElementById('xg'); if (g && top) g.scrollTop = top;
+  }
+  async function xConfirm() {
+    var X = state.x; if (!X || X.busy || !X.picks.length) return;
+    X.busy = true; X.error = ''; render();
+    var r = await xCall(X.pass, X.picks.join('|'));
+    if (state.x !== X || state.view !== 'xmgr') return;
+    X.busy = false;
+    if (!r.ok || !Array.isArray(r.people)) { X.error = r.error || '讀不到這幾區的名單'; render(); return; }
+    var ms = Array.isArray(r.mgrs) && r.mgrs.length ? r.mgrs.map(String) : (r.mgr ? [String(r.mgr)] : X.picks.slice());
+    state.cross = { mgrs: ms, mgr: ms.join('、'), sup: r.sup || '', people: r.people, at: Date.now() };
+    backToList();
+  }
+  function viewXBlock() {
+    var p = state.person || {};
+    return header() + '<div class="bd center"><div class="cf-l">這個工號不是本區的夥伴</div>' +
+      '<div class="cf-n">' + esc(p.no || '') + '</div>' +
+      '<div class="stale-t">不能直接在這家店打卡。<br>按錯了請按「重新輸入」' + (state.list && state.list.xArea ? '；來支援的夥伴請按「跨區支援」' : '') + '。</div>' +
+      '<div class="row"><button class="btn gray" id="back">← 重新輸入</button>' +
+      (state.list && state.list.xArea ? '<button class="btn go" id="xopen">跨區支援</button>' : '') + '</div></div>';
+  }
+  function viewXPass() {
+    var X = state.x || {};
+    return header() + '<div class="bd center"><div class="cf-l">跨區支援</div>' +
+      '<div class="stale-t">請輸入跨區支援密碼</div>' +
+      '<input class="q xq" id="xp" type="password" autocomplete="off" maxlength="40">' +
+      (X.error ? '<div class="warnbox">' + esc(X.error) + '</div>' : '') +
+      '<div class="row"><button class="btn gray" id="xback">← 返回</button>' +
+      '<button class="btn go" id="xok"' + (X.busy ? ' disabled' : '') + '>' + (X.busy ? '確認中…' : '下一步') + '</button></div></div>';
+  }
+  function viewXMgr() {
+    var X = state.x || {}, picks = X.picks || [], max = X.max || 3, full = picks.length >= max, many = xAll().length > 8;
+    var h = header() + '<div class="bd pad"><div class="cf-l">選擇轄區（最多 ' + max + ' 區）</div>' +
+      '<div class="xs-h">來支援的夥伴是哪一區的？先點縣市，再勾區經理（名字後面是他的門市所在地區）。點一下勾選，再點一次取消。</div>';
+    if (many) h += '<input class="q xf" id="xf" type="text" autocomplete="off" spellcheck="false" maxlength="30" placeholder="直接打地區或區經理的名字也可以（例如 鶯歌、ki）" value="' + esc(X.q || '') + '">';
+    if (xUseTabs()) h += '<div class="xtabs' + (xWords().length ? ' dim' : '') + '" id="xtabs">' + xTabsHtml() + '</div>';
+    h += '<div class="xlist" id="xg">' + xGridHtml() + '</div>';
+    h += '<div class="xsel" id="xsel">' + (picks.length
+      ? '已選 ' + picks.length + '／' + max + ' 區：' + picks.map(function (m) { return esc(m + xAreaTextAll(m)); }).join('、') + (full ? '　已經選滿，要換請先點掉一區' : '')
+      : '還沒選') + '</div>';
+    if (X.error) h += '<div class="warnbox">' + esc(X.error) + '</div>';
+    return h + '<div class="row"><button class="btn gray" id="xback">← 返回</button>' +
+      '<button class="btn go" id="xgo"' + (X.busy || !picks.length ? ' disabled' : '') + '>' + (X.busy ? '讀取中…' : (picks.length ? '確定（' + picks.length + ' 區）' : '確定')) + '</button></div></div>';
+  }
+  function bindXList() {
+    root.querySelectorAll('button[data-xm]').forEach(function (b) { b.onclick = function () { xToggle(b.getAttribute('data-xm')); }; });
+    root.querySelectorAll('button[data-xr]').forEach(function (b) { b.onclick = function () {
+      var X = state.x; if (!X || X.busy) return;
+      var r = xRegions().filter(function (x) { return x.name === b.getAttribute('data-xr'); })[0]; if (!r) return;
+      X.region = r.name; X.county = r.counties[0] || ''; X.q = '';
+      var f = root.getElementById('xf'); if (f) f.value = '';
+      xRefresh();
+    }; });
+    root.querySelectorAll('button[data-xc]').forEach(function (b) { b.onclick = function () {
+      var X = state.x; if (!X || X.busy) return;
+      X.county = b.getAttribute('data-xc') || ''; X.q = '';
+      var f = root.getElementById('xf'); if (f) f.value = '';
+      xRefresh();
+    }; });
+  }
+  function bindX() {
+    var xo = root.getElementById('xopen'); if (xo) xo.onclick = openX;
+    var xe = root.getElementById('xend'); if (xe) xe.onclick = endX;
+    var xb = root.getElementById('xback'); if (xb) xb.onclick = backToList;
+    var xk = root.getElementById('xok'); if (xk) xk.onclick = xSubmitPass;
+    var xp = root.getElementById('xp'); if (xp) xp.onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); xSubmitPass(); } };
+    bindXList();
+    var xf = root.getElementById('xf');
+    if (xf) {
+      xf.oninput = function () { var X = state.x; if (!X) return; X.q = String(xf.value || ''); xRefresh(); };
+      xf.onkeydown = function (e) {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        var one = xShown(); if (one.length === 1 && state.x && state.x.picks.indexOf(one[0]) < 0) xToggle(one[0]);   // 只剩一位的時候按 Enter 就是勾他
+      };
+    }
+    var xg = root.getElementById('xgo'); if (xg) xg.onclick = xConfirm;
+  }
+
+  function render() {
+    fabShow();
+    if (state.view === 'closed') { ov.className = ''; ov.innerHTML = ''; return; }
+    ov.className = 'ov';
+    if (state.view === 'off') ov.innerHTML = '<div class="card small">' + viewOff() + '</div>';
+    else if (state.view === 'pad') ov.innerHTML = '<div class="card pad">' + viewPad() + '</div>';
+    else if (state.view === 'confirm') ov.innerHTML = '<div class="card small">' + viewConfirm() + '</div>';
+    else if (state.view === 'working') ov.innerHTML = '<div class="card small"><div class="bd center"><div class="spin"></div><div class="cf-l">打卡中，請稍候…</div></div></div>';
+    else if (state.view === 'done') ov.innerHTML = viewDone();
+    else if (state.view === 'multi') ov.innerHTML = '<div class="card multi">' + viewMulti() + '</div>';
+    else if (state.view === 'enwait') ov.innerHTML = '<div class="card small">' + header() + '<div class="bd center"><div class="spin"></div><div class="cf-l">讀取中，請稍候…</div></div></div>';
+    else if (state.view === 'swait') ov.innerHTML = '<div class="card small"><div class="bd center"><div class="spin"></div><div class="cf-l">查詢中，請稍候…</div></div></div>';
+    else if (state.view === 'sreg') ov.innerHTML = '<div class="card small">' + viewSReg() + '</div>';
+    else if (state.view === 'xblock') ov.innerHTML = '<div class="card small">' + viewXBlock() + '</div>';
+    else if (state.view === 'xpass') ov.innerHTML = '<div class="card small">' + viewXPass() + '</div>';
+    else if (state.view === 'xmgr') ov.innerHTML = '<div class="card pad">' + viewXMgr() + '</div>';
+    bind(); tick();
+  }
+
+  function bind() {
+    var x = root.getElementById('x'); if (x) x.onclick = close;
+    root.querySelectorAll('button.p').forEach(function (b) {
+      b.onclick = function () {
+        var no = normNo(b.getAttribute('data-no'));
+        var p = findByNo(no) || { no: no, name: '' };
+        choose({ no: no, name: p.name, store: p.store });
+      };
+    });
+    root.querySelectorAll('button.k').forEach(function (b) { b.onclick = function () { press(b.getAttribute('data-k')); b.blur(); }; });
+    var mul = root.getElementById('mul'); if (mul) mul.onclick = openMulti;
+    bindMulti();
+    var offx = root.getElementById('offx'); if (offx) offx.onclick = close;
+    var rld = root.getElementById('rld'); if (rld) rld.onclick = function () { location.reload(); };
+    var next = root.getElementById('next'); if (next) next.onclick = goNext;
+    var sug = root.getElementById('sug');
+    if (sug) sug.onclick = function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button.sg') : null;
+      if (!b) return;
+      var no = normNo(b.getAttribute('data-no')), p = findByNo(no) || { no: no, name: '' };
+      choose({ no: no, name: p.name, store: p.store });
+    };
+    var alt = root.getElementById('alt');
+    if (alt) alt.onclick = function () { state.showSearch = !state.showSearch; state.query = ''; render(); var qq = root.getElementById('q'); if (qq) qq.focus(); };
+    var q = root.getElementById('q');
+    if (q) q.oninput = function () { state.query = q.value; root.getElementById('sr').innerHTML = searchHtml(); bind(); };
+    var back = root.getElementById('back'); if (back) back.onclick = function () { if (state.person && state.person.staff) staffPad(); else backToList(); };   // 區經理／店長按錯：回到 SPTTW 的輸入
+    bindX();
+    bindStaff();
+    var go = root.getElementById('go'); if (go) go.onclick = doPunch;
+    var fin = root.getElementById('fin');
+    if (fin) {
+      fin.onclick = finish;
+      clearInterval(state.closeTimer);
+      if (!cfg.successStay) state.closeTimer = setInterval(function () {
+        state.countdown--;
+        var cd = root.getElementById('cd'); if (cd) cd.textContent = Math.max(0, state.countdown);
+        if (state.countdown <= 0) finish();
+      }, 1000);
+    }
+  }
+
+  function tick() {
+    var now = new Date();
+    root.querySelectorAll('[data-clock]').forEach(function (el) { el.textContent = fmtTime(now); });
+  }
+  var tickTimer = setInterval(function () {
+    if (state.view !== 'closed') tick(); else fabShow();
+    if (state.cross && state.view === 'pad' && !state.digits && !state.showSearch && Date.now() - state.cross.at > 180000) { state.cross = null; render(); }   // 跨區支援 3 分鐘沒用就回到本區名單
+    if (state.staff && state.view === 'pad' && !state.digits && Date.now() - state.staffAt > 60000) { state.staff = false; render(); }   // 區經理／店長模式 1 分鐘沒用就回到夥伴打卡
+    if ((state.view === 'closed' || state.view === 'off') && Date.now() >= enNext) checkEnabled(false);   // 定時跟 Sheet 確認有沒有開放
+  }, 1000);
+  checkEnabled(false);
+  function onKey(e) {
+    if (state.view === 'closed' || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Escape' && /^(pad|confirm|off|enwait|xblock|xpass|xmgr|swait|sreg)$/.test(state.view)) { close(); return; }
+    if (state.view !== 'pad' || state.stale) return;
+    var t = e.composedPath ? e.composedPath()[0] : e.target;
+    if (t && t.id === 'q') return;                       // 正在姓名查詢框裡打字
+    if (/^[0-9]$/.test(e.key)) press(e.key);
+    else if (e.key === 'Backspace') press('B');
+    else if (e.key === 'Delete') press('C');
+    else if (e.key === 'Enter') goNext();
+    else return;
+    e.preventDefault(); e.stopPropagation();           // 不要讓數字打進後面的 Point 頁面
+  }
+  document.addEventListener('keydown', onKey, true);
+
+  HOST.onOpen(function () { open(); });
+
+  send({ type: 'punchGetCfg' }).then(function (r) {
+    if (dead) return;
+    if (r && r.ok && r.cfg) cfg = Object.assign(cfg, r.cfg);
+    if (HOST.autoOpen) open();
+    else if (cfg.autoOpen && (location.pathname === '/' || location.pathname === '/dashboard')) open();
+  });
+
+  function css() {
+    return [
+      ':host{all:initial}',
+      '*{box-sizing:border-box;font-family:"Microsoft JhengHei","PingFang TC","Noto Sans TC",system-ui,sans-serif}',
+      '.fab{position:fixed;top:10px;left:50%;transform:translateX(-50%);background:#ee4d2d;color:#fff;border:0;border-radius:999px;padding:9px 22px;font-size:16px;font-weight:800;cursor:pointer;box-shadow:0 4px 14px rgba(238,77,45,.45);letter-spacing:1px}',
+      '.fab:hover{background:#d73211}',
+      '.ov{position:fixed;inset:0;background:rgba(15,23,42,.72);display:flex;align-items:center;justify-content:center;padding:20px}',
+      '.card{background:#fff;border-radius:18px;width:min(1100px,100%);max-height:94vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,.35)}',
+      '.card.small{width:min(620px,100%)}', '.card.pad{width:min(900px,100%)}',
+      '.bd.pad{padding:14px 26px 18px;display:flex;flex-direction:column;align-items:stretch}',
+      '.pd-wrap{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:22px;align-items:stretch}',
+      '.pd-left{display:flex;flex-direction:column;min-width:0}',
+      '.pd-side{border-left:2px solid #e2e8f0;padding-left:20px;display:flex;flex-direction:column;gap:clamp(5px,1vh,8px);min-height:0;overflow:hidden}',
+      '.sg-t{font-size:16px;font-weight:800;color:#334155;margin:4px 0 2px}',
+      '.sg-e{font-size:15px;color:#64748b;line-height:1.6;padding-top:6px}',
+      '.sg{display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left;background:#f8fafc;border:2px solid #e2e8f0;border-radius:12px;padding:clamp(4px,.9vh,8px) 14px;cursor:pointer;min-height:clamp(46px,7.6vh,62px);justify-content:center}',
+      '.sg:hover,.sg:focus{border-color:#ee4d2d;background:#fff4f0;outline:0}',
+      '.sg-n{font-size:clamp(19px,3.2vh,24px);font-weight:800;color:#0f172a;line-height:1.2}',
+      '.sg-i{font-size:14px;color:#64748b;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}.sg-i b{color:#ee4d2d}',
+      '.sg-more{font-size:14px;color:#b45309;font-weight:700;padding:2px 2px 0}',
+      '@media (max-width:760px){.pd-wrap{grid-template-columns:1fr}.pd-side{border-left:0;border-top:2px solid #e2e8f0;padding:10px 0 0}}',
+      '.pd-disp{display:flex;justify-content:center;align-items:center;gap:8px;margin-top:4px}',
+      '.pd-disp.st{gap:5px}.pd-disp.st .pd-pre{font-size:clamp(20px,3.8vh,28px);letter-spacing:1px;margin-right:4px}.pd-disp.st .pd-d{width:clamp(32px,5.8vh,44px);height:clamp(44px,7.8vh,58px);font-size:clamp(24px,4.8vh,36px);border-radius:10px}',
+      '.sgt{font-size:17px;margin-top:8px}.q.sgn{margin:16px 0 0;text-align:center;font-size:24px;font-weight:700}.sgr{display:flex;gap:12px;justify-content:center;margin-top:14px}',
+      '.sgb{flex:1;max-width:200px;font-size:22px;font-weight:800;padding:14px 10px;border:3px solid #cbd5e1;border-radius:14px;background:#fff;color:#334155;cursor:pointer}.sgb.on{border-color:#ee4d2d;background:#fff1ee;color:#c2410c}',
+      '.pd-pre{font-size:clamp(26px,5vh,38px);font-weight:900;color:#64748b;margin-right:6px;letter-spacing:2px}',
+      '.pd-d{width:clamp(44px,8vh,60px);height:clamp(54px,9.6vh,72px);border:3px solid #cbd5e1;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:clamp(32px,6.4vh,48px);font-weight:900;color:#0f172a;font-variant-numeric:tabular-nums;background:#f8fafc}',
+      '.pd-d.on{border-color:#ee4d2d;background:#fff}.pd-d.opt:not(.on){border-style:dashed;opacity:.55}',
+      '.pd-info{min-height:clamp(34px,6vh,46px);display:flex;justify-content:center;align-items:center;gap:12px;margin:6px 0 8px;text-align:center}',
+      '.pi-hint{font-size:16px;color:#64748b}.pi-ok{font-size:clamp(24px,4.6vh,34px);font-weight:900;color:#15803d}.pi-st{font-size:16px;color:#475569}.pi-warn{font-size:16px;font-weight:700;color:#b45309}',
+      '.keys{display:grid;grid-template-columns:repeat(3,1fr);gap:clamp(6px,1.3vh,10px)}',
+      '.k{height:clamp(46px,9.2vh,74px);font-size:clamp(26px,5vh,38px);font-weight:800;border:2px solid #e2e8f0;border-radius:14px;background:#f8fafc;color:#0f172a;cursor:pointer;font-variant-numeric:tabular-nums}',
+      '.k:hover{border-color:#ee4d2d;background:#fff4f0}.k:active{background:#fed7aa}.k.fn{font-size:clamp(18px,3.2vh,24px);color:#475569;background:#eef2f7}',
+      '.btn.wide{flex:none;width:100%;margin-top:clamp(8px,1.6vh,14px);padding:clamp(10px,2.2vh,18px) 12px}.btn:disabled,.btn.go:disabled{background:#cbd5e1;color:#fff;cursor:not-allowed}',
+      '.stale-t{font-size:20px;color:#334155;margin-top:14px;line-height:1.7}',
+      '.card.done{width:min(380px,100%)}',
+      '.dn-hd{background:#ee4d2d;color:#fff;text-align:center;padding:16px 18px 14px}.done.bk .dn-hd{background:#b91c1c}',
+      '.dn-st{font-size:15px;font-weight:700;letter-spacing:1px;opacity:.95}',
+      '.dn-name{font-size:38px;font-weight:900;line-height:1.25;margin-top:2px}.dn-date{font-size:17px;font-weight:700;opacity:.92}',
+      '.dn-bd{padding:16px 20px;overflow:auto}',
+      '.dn-two{display:grid;grid-template-columns:1fr 1fr;gap:10px;text-align:center}.dn-two span{display:block;font-size:14px;color:#64748b;font-weight:700}',
+      '.dn-two b{display:block;font-size:34px;font-weight:900;color:#0f172a;font-variant-numeric:tabular-nums;line-height:1.2}',
+      '.dn-list{display:grid;gap:6px}.dn-row{display:flex;justify-content:space-between;align-items:baseline;gap:10px}',
+      '.dn-row b{font-size:23px;font-weight:800;color:#0f172a;font-variant-numeric:tabular-nums;white-space:nowrap}.dn-row span{font-size:14px;color:#64748b;font-weight:700;text-align:right}',
+      '.dn-total{display:flex;justify-content:space-between;align-items:baseline;border-top:2px solid #e2e8f0;margin-top:12px;padding-top:10px}',
+      '.dn-total span{font-size:16px;color:#64748b;font-weight:800}.dn-total b{font-size:28px;font-weight:900;color:#ee4d2d;font-variant-numeric:tabular-nums}.done.bk .dn-total b{color:#b91c1c}',
+      '.dn-note{font-size:13px;color:#94a3b8;text-align:center;margin-top:6px}',
+      '.dn-warn{background:#fff7ed;border:1px solid #fdba74;color:#9a3412;border-radius:10px;padding:8px 12px;font-size:14px;font-weight:700;line-height:1.5;margin-top:12px}',
+      '.done.bk .dn-warn{background:#fef2f2;border-color:#fca5a5;color:#991b1b}',
+      '.btn.dn-fin{display:block;width:100%;flex:none;margin-top:14px;padding:11px;font-size:18px;background:#ee4d2d;color:#fff}.btn.dn-fin:hover{background:#d73211}.done.bk .btn.dn-fin{background:#b91c1c}',
+      '.dn-more{text-align:center;margin-top:6px}.dn-more:empty{display:none}',
+      '.card.multi{width:min(880px,100%)}.bd.mu{padding:16px 24px 22px}',
+      '.mu-t{font-size:24px;font-weight:900;color:#0f172a}.mu-p{font-size:16px;color:#475569;margin-top:2px}.mu-h{font-size:15px;color:#64748b;margin:8px 0 12px;line-height:1.5}',
+      '.mu-seg{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#f8fafc;border:2px solid #e2e8f0;border-radius:14px;padding:10px 14px;margin-bottom:10px}',
+      '.mu-n{font-size:16px;font-weight:800;color:#334155;min-width:54px}.mu-to{font-size:18px;color:#64748b}',
+      '.mu-time{font-size:20px;font-weight:800;padding:6px 8px;border:2px solid #cbd5e1;border-radius:10px;font-variant-numeric:tabular-nums;width:186px;font-family:inherit}.mu-time:focus{border-color:#ee4d2d;outline:0}',
+      '.mu-st{display:flex;flex-wrap:wrap;gap:8px;align-items:center;flex:1;min-width:240px}',
+      '.mu-chip{display:inline-flex;align-items:center;gap:6px;background:#ffedd5;color:#9a3412;border-radius:999px;padding:5px 6px 5px 14px;font-size:17px;font-weight:800}',
+      '.mu-x{border:0;background:rgba(0,0,0,.1);color:#9a3412;border-radius:50%;width:24px;height:24px;cursor:pointer;font-size:12px;line-height:1}',
+      '.mu-add{border:2px dashed #ee4d2d;background:#fff;color:#ee4d2d;border-radius:999px;padding:5px 14px;font-size:16px;font-weight:800;cursor:pointer}',
+      '.mu-del{border:0;background:none;font-size:18px;cursor:pointer;opacity:.6}.mu-del:hover{opacity:1}',
+      '.mu-pick{border:2px solid #fdba74;border-radius:14px;padding:10px 12px;margin:-4px 0 10px;background:#fffaf5}.mu-pick .q{margin:0 0 8px;font-size:18px;padding:9px 12px}',
+      '.mu-opts{display:flex;flex-wrap:wrap;gap:8px;max-height:150px;overflow:auto}',
+      '.mu-opt{border:2px solid #e2e8f0;background:#fff;border-radius:10px;padding:7px 12px;font-size:16px;font-weight:700;cursor:pointer}.mu-opt:hover{border-color:#ee4d2d;background:#fff4f0}',
+      '.mu-ok{font-size:28px;font-weight:900;color:#15803d;margin-bottom:6px}',
+      '.mu-sum{background:#f1f5f9;border-radius:12px;padding:12px 16px;font-size:19px;font-weight:700;line-height:1.8;font-variant-numeric:tabular-nums;white-space:pre-line;margin-top:10px}',
+      '.pd-ver{text-align:center;font-size:11px;color:#94a3b8;margin-top:2px}',
+      '.pd-alt.big{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:8px 10px;margin-top:10px}.pd-alt.big .lnk{font-size:16px;white-space:nowrap}.pd-alt.big .lnk.pill{font-size:17px;font-weight:800;color:#c2410c;background:#fff7ed;border:2px solid #fdba74;border-radius:10px;padding:5px 14px;text-decoration:none}.pd-alt.big .lnk.pill:hover{background:#ffedd5}',
+      '.pd-alt{text-align:center;margin-top:8px}.lnk{background:none;border:0;color:#475569;font-size:15px;text-decoration:underline;cursor:pointer;padding:4px 8px}',
+      '.bd.pad .q{margin:8px 0 10px;font-size:18px;padding:10px 14px}',
+      '.hd{background:linear-gradient(135deg,#ee4d2d,#ff7337);color:#fff;padding:16px 22px;display:flex;justify-content:space-between;align-items:center;gap:12px}',
+      '.hd-t{font-size:24px;font-weight:800}.hd-s{font-size:20px;font-weight:800;margin-top:2px}',
+      '.hd-r{display:flex;align-items:center;gap:14px}.clock{font-size:26px;font-weight:800;font-variant-numeric:tabular-nums}',
+      '.x{background:rgba(255,255,255,.22);border:0;color:#fff;width:42px;height:42px;border-radius:50%;font-size:20px;cursor:pointer}',
+      '.bd{padding:18px 22px 24px;overflow:auto}.bd.center{text-align:center;padding:30px 26px 32px}',
+      '.sec{font-size:17px;font-weight:800;color:#334155;margin:14px 0 10px}',
+      '.note{background:#fff7ed;border:1px solid #fdba74;color:#9a3412;border-radius:10px;padding:10px 14px;font-size:15px;margin-bottom:6px}',
+      '.xn{font-weight:700}.xq{margin-top:16px;text-align:center;letter-spacing:4px}.xs-t{font-size:16px;font-weight:800;color:#475569;margin:14px 0 8px}.xgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;max-height:46vh;overflow:auto}.xb{border:2px solid #cbd5e1;background:#fff;border-radius:12px;padding:14px 10px;font-size:18px;font-weight:700;color:#0f172a;cursor:pointer}.xb:hover{border-color:#ee4d2d}.xb.on{border-color:#ee4d2d;background:#fff1ec;color:#c2410c}.xb:disabled{opacity:.5;cursor:default}.xs-h{font-size:15px;color:#64748b;margin:6px 0 12px}.bd.pad .q.xf{margin:0 0 8px}.xls{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}.xl{min-width:38px;height:36px;padding:0 9px;border:2px solid #cbd5e1;background:#fff;border-radius:9px;font-size:15px;font-weight:800;color:#334155;cursor:pointer}.xl:hover{border-color:#ee4d2d}.xl.on{border-color:#ee4d2d;background:#fff1ec;color:#c2410c}.xrg{display:flex;gap:8px;margin:0 0 8px}.xrb{flex:1 1 0;height:42px;border:2px solid #cbd5e1;background:#f8fafc;border-radius:10px;font-size:17px;font-weight:800;color:#334155;cursor:pointer}.xrb:hover{border-color:#ee4d2d}.xrb.on{border-color:#ee4d2d;background:#ee4d2d;color:#fff}.xtabs.dim{opacity:.45}.xlist{border:2px solid #e2e8f0;border-radius:12px;max-height:30vh;overflow:auto;background:#fff}.xr{display:flex;align-items:center;gap:12px;width:100%;border:0;border-bottom:1px solid #e2e8f0;background:#fff;padding:11px 14px;font-size:18px;text-align:left;color:#0f172a;cursor:pointer}.xr:last-child{border-bottom:0}.xr:hover{background:#fff7f3}.xr.on{background:#fff1ec}.xr:disabled{opacity:.45;cursor:default}.xck{flex:0 0 24px;width:24px;height:24px;border:2px solid #94a3b8;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font-size:17px;font-weight:900;color:#fff;background:#fff}.xr.on .xck{background:#ee4d2d;border-color:#ee4d2d}.xr-n{font-weight:800;white-space:nowrap}.xr-a{color:#475569;font-size:16px}.xnone{color:#64748b;font-size:16px;padding:14px}.xsel{margin:14px 0 2px;font-size:17px;font-weight:800;color:#0f172a;min-height:24px}',
+      '.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}',
+      '.p{display:flex;flex-direction:column;align-items:flex-start;gap:3px;text-align:left;background:#f8fafc;border:2px solid #e2e8f0;border-radius:14px;padding:14px 16px;cursor:pointer;min-height:96px}',
+      '.p:hover,.p:focus{border-color:#ee4d2d;background:#fff4f0;outline:0}',
+      '.p.manual{border-style:dashed;margin-top:10px;width:100%}',
+      '.p-n{font-size:24px;font-weight:800;color:#0f172a}.p-i{font-size:15px;color:#475569;font-variant-numeric:tabular-nums}.p-s{font-size:14px;color:#64748b}',
+      '.tag{display:inline-block;background:#e0e7ff;color:#3730a3;border-radius:6px;padding:1px 8px;font-size:13px;font-weight:700}.tag.warn{background:#fef3c7;color:#92400e}',
+      '.q{width:100%;font-size:20px;padding:13px 16px;border:2px solid #cbd5e1;border-radius:12px;margin-bottom:12px}.q:focus{border-color:#ee4d2d;outline:0}',
+      '.empty{color:#64748b;font-size:15px;padding:6px 2px}',
+      '.cf-l{font-size:20px;color:#475569;font-weight:700}.cf-n{font-size:56px;font-weight:900;color:#0f172a;margin-top:10px;line-height:1.15}',
+      '.cf-i{font-size:26px;color:#334155;font-variant-numeric:tabular-nums;margin-top:4px}.cf-k{font-size:19px;color:#ee4d2d;font-weight:800;margin-top:10px}.cf-st{font-size:24px;font-weight:800;color:#0f172a;margin-top:8px}',
+      '.warnbox{background:#fffbeb;border:2px solid #f59e0b;color:#92400e;border-radius:12px;padding:12px 16px;font-size:17px;font-weight:700;margin-top:16px;line-height:1.5}',
+      '.row{display:flex;gap:14px;margin-top:24px}.btn{flex:1;border:0;border-radius:14px;padding:18px 12px;font-size:22px;font-weight:800;cursor:pointer}',
+      '.btn.gray{background:#e2e8f0;color:#334155}.btn.go{background:#16a34a;color:#fff;flex:1.5}.btn.amber{background:#d97706;color:#fff;flex:1.5}',
+      '.spin{width:64px;height:64px;border:7px solid #fed7aa;border-top-color:#ee4d2d;border-radius:50%;margin:10px auto 22px;animation:sp 0.9s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}',
+      '@media (prefers-reduced-motion:reduce){.spin,.pulse{animation:none}}'
+    ].join('');
+  }
+};

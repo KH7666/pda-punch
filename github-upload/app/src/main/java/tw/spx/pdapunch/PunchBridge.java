@@ -54,7 +54,7 @@ final class PunchBridge {
                 default: return response(error("不支援的打卡訊息。"));
             }
         } catch (Exception ex) {
-            return response(error(safeMessage(ex)));
+            return safeErrorResponse(safeMessage(ex));
         }
     }
 
@@ -405,6 +405,15 @@ final class PunchBridge {
 
     private static JSONObject response(JSONObject data) throws JSONException {
         return data == null ? error("沒有回傳資料。" ) : data;
+    }
+
+    private static JSONObject safeErrorResponse(String message) {
+        JSONObject json = new JSONObject();
+        try {
+            json.put("ok", false);
+            json.put("error", message == null ? "操作失敗。" : message);
+        } catch (JSONException ignored) { }
+        return json;
     }
 
     private static String safeMessage(Exception ex) {

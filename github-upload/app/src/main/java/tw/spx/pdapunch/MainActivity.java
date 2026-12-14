@@ -86,7 +86,6 @@ public final class MainActivity extends Activity {
     @Override protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        enterImmersiveMode();
         secureStore = new SecureStore(this);
         try {
             embeddedUi = readAsset("ui.html");
@@ -178,6 +177,7 @@ public final class MainActivity extends Activity {
         statusParams.setMargins(dp(6), dp(10), 0, 0);
         root.addView(statusText, statusParams);
         setContentView(root);
+        enterImmersiveMode();
 
         if (!bridgeReady) {
             showFatal("這台 PDA 的 Android System WebView 版本太舊，請先更新 WebView 後再使用。" );
@@ -426,18 +426,24 @@ public final class MainActivity extends Activity {
     private int dp(int value) { return (int) (value * getResources().getDisplayMetrics().density + 0.5f); }
 
     private void enterImmersiveMode() {
+        View decorView = getWindow().getDecorView();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             getWindow().setDecorFitsSystemWindows(false);
-            android.view.WindowInsetsController controller = getWindow().getInsetsController();
+            android.view.WindowInsetsController controller = decorView.getWindowInsetsController();
             if (controller != null) {
                 controller.hide(android.view.WindowInsets.Type.statusBars() | android.view.WindowInsets.Type.navigationBars());
                 controller.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             }
         } else {
-            getWindow().getDecorView().setSystemUiVisibility(
+            decorView.setSystemUiVisibility(
                     View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
                             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
         }
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) enterImmersiveMode();
     }
 
     @Override protected void onResume() {

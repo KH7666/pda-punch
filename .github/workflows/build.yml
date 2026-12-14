@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'APK version, e.g. 1.1.0'
+        description: 'APK version, e.g. 1.1.1'
         required: true
         default: '1.1.0'
         type: string

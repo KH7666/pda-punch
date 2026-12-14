@@ -2,9 +2,17 @@
 
 這個 repo 維護既有 `tw.spx.pdapunch` Android App。新版沿用相同套件名稱與公司簽章，可原地更新既有 PDA。
 
+## 雙入口、同一套打卡
+
+- 電腦入口：Chrome Point 擴充功能。
+- PDA 入口：Android App 在自己的 WebView 登入 Point，再顯示同一套打卡畫面。
+- 唯一畫面來源是 `shared/ui.html`；Apps Script 部署成 `ui.html`，Android APK 直接把 `shared/` 納入 assets。
+- 兩邊都呼叫主 Apps Script 的 `list`、`day`、`ui`、`punch`，使用同一個 `STORE_KEY`，建立 Point TO 並寫回同一份打卡紀錄和每日工時計算。
+- 舊的 `PDA1`／`PDA_KEY` 獨立 PDA 服務不屬於這條流程；歷史 PDA 分頁保留查閱，不再作為新 APK 的後端。
+
 ## 目前版本內容
 
-- 內建打卡畫面為交接包的 `ui.html` 1.10.2，執行於登入中的 SPX Point WebView。
+- 共用打卡畫面為 `shared/ui.html` 1.10.2，執行於登入中的 SPX Point WebView。
 - 原生橋接只允許門市名單、每日紀錄、畫面更新、連線檢查及打卡；不讀取或複製 Point Cookie。
 - 雲端畫面版本經標頭、版本與程式入口檢查；新畫面載入失敗時退回 APK 內建版。
 - 門市名單可加密暫存；打卡失敗時加密排入最多 500 筆的待送佇列，恢復連線後補送。
@@ -26,7 +34,7 @@ Alias 沿用既有的 `pda`。Workflow 不會把簽章檔放入 repo 或 Release
 
 ## 門市設定
 
-每家門市需由公司受控管理端產生新的 `STORE-PUNCH-V1:` 設定 QR。舊格式 `PDA1|網址|金鑰` 不含新版 Point TO 所需的站點及 To Pack 名稱，請依 [`docs/setting-code.md`](docs/setting-code.md) 產生完整設定。不要把 QR 原文或金鑰放進 GitHub。
+由主 Apps Script 加入 [`apps-script/PointPdaSetupCode.gs`](apps-script/PointPdaSetupCode.gs)，並在 `onOpen()` 加入選單項目後產生 `STORE-PUNCH-V1:` 設定 QR。它使用主系統 `STORE_KEY`、`預設站點` 和 `PDA Point To Pack 名稱`。To Pack 名稱目前預設為「門市打卡用_測試」。舊格式 `PDA1|網址|金鑰` 不含新版 Point TO 所需欄位，不能給此 APK 使用。不要把 QR 原文或金鑰放進 GitHub。
 
 ## 發布前驗收
 

@@ -15,6 +15,12 @@ android {
     namespace = "tw.spx.pdapunch"
     compileSdk = 36
 
+    sourceSets {
+        getByName("main") {
+            assets.srcDir("../../shared")
+        }
+    }
+
     defaultConfig {
         applicationId = "tw.spx.pdapunch"
         minSdk = 26

@@ -5,8 +5,11 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.HashSet;
 import java.util.Set;
@@ -24,6 +27,9 @@ final class PunchBridge {
     private volatile String embeddedVersion;
     private volatile String cloudCode = "";
     private volatile String cloudVersion = "";
+    private volatile String pointStatus = "checking";
+    private volatile String cloudStatus = "unknown";
+    private volatile long cloudCheckedAt = 0L;
 
     PunchBridge(SecureStore store, WebAppClient api, String embeddedCode) {
         this.store = store;
@@ -41,6 +47,7 @@ final class PunchBridge {
         try {
             switch (type) {
                 case "punchGetCfg": return response(getUiConfig());
+                case "punchPointStatus": return response(applyPointStatus(message.optString("status", "unknown")));
                 case "punchStoreGet": return response(getStore());
                 case "punchStoreSet": return response(setStore(message.optJSONObject("store")));
                 case "punchGetList": return response(getList(message));
@@ -54,14 +61,110 @@ final class PunchBridge {
                 default: return response(error("不支援的打卡訊息。"));
             }
         } catch (Exception ex) {
-            return safeErrorResponse(safeMessage(ex));
+            JSONObject failure = safeErrorResponse(safeMessage(ex));
+            try { return addUiMetadata(failure); } catch (JSONException ignored) { return failure; }
         }
     }
 
     void probeUi() {
         PunchConfig config = store.loadConfig();
-        if (config == null) return;
-        try { checkUi(currentUiVersion()); } catch (Exception ignored) { }
+        if (config == null) { setCloudStatus("unconfigured"); return; }
+        setCloudStatus("checking");
+        try { checkUi(currentUiVersion(), true); }
+        catch (Exception ignored) { }
+    }
+
+    void setPointStatus(String status) {
+        pointStatus = validPointStatus(status) ? status : "unknown";
+    }
+
+    String statusLine() {
+        return "Point：" + pointStatusLabel(pointStatus) + "　雲端：" + cloudStatusLabel() + "　待補：" + queuedCount();
+    }
+
+    String statusDetails() {
+        String checkedAt = cloudCheckedAt == 0L ? "" : "（檢查時間 " + new SimpleDateFormat("HH:mm:ss", Locale.TAIWAN).format(new Date(cloudCheckedAt)) + "）";
+        return "Point：" + pointStatusLabel(pointStatus) + "\n雲端：" + cloudStatusLabel() + checkedAt + "\n待補送紀錄：" + queuedCount() + " 筆";
+    }
+
+    private JSONObject applyPointStatus(String status) throws JSONException {
+        setPointStatus(status);
+        return addUiMetadata(ok());
+    }
+
+    private static boolean validPointStatus(String status) {
+        return "checking".equals(status) || "connected".equals(status) || "loggedOut".equals(status) ||
+                "offline".equals(status) || "storeMissing".equals(status) || "error".equals(status) || "unknown".equals(status);
+    }
+
+    private static String pointStatusLabel(String status) {
+        switch (status == null ? "unknown" : status) {
+            case "connected": return "已登入";
+            case "loggedOut": return "未登入";
+            case "offline": return "網路無法確認";
+            case "storeMissing": return "未選門市";
+            case "error": return "狀態異常";
+            case "checking": return "確認中";
+            default: return "未確認";
+        }
+    }
+
+    private String cloudStatusLabel() {
+        if (store.loadConfig() == null) return "未設定";
+        switch (cloudStatus == null ? "unknown" : cloudStatus) {
+            case "connected": return "已連線";
+            case "disconnected": return "未連接";
+            case "error": return "雲端回應異常";
+            case "checking": return "檢查中";
+            case "unconfigured": return "未設定";
+            default: return "未確認";
+        }
+    }
+
+    private void setCloudStatus(String status) {
+        cloudStatus = status;
+        cloudCheckedAt = "checking".equals(status) || "unconfigured".equals(status) ? 0L : System.currentTimeMillis();
+    }
+
+    private void recordCloudResponse(JSONObject response) {
+        setCloudStatus(response != null && response.optBoolean("ok") ? "connected" : "error");
+    }
+
+    private JSONObject cloudGet(PunchConfig config, String action, Map<String, String> parameters) throws IOException, JSONException {
+        try {
+            JSONObject result = api.get(config, action, parameters);
+            recordCloudResponse(result);
+            return result;
+        } catch (IOException ex) {
+            setCloudStatus(cloudFailureStatus(ex));
+            throw ex;
+        } catch (JSONException ex) {
+            setCloudStatus("error");
+            throw ex;
+        }
+    }
+
+    private JSONObject cloudPostPunch(PunchConfig config, JSONObject record) throws IOException, JSONException {
+        try {
+            JSONObject result = api.postPunch(config, record);
+            recordCloudResponse(result);
+            return result;
+        } catch (IOException ex) {
+            setCloudStatus(cloudFailureStatus(ex));
+            throw ex;
+        } catch (JSONException ex) {
+            setCloudStatus("error");
+            throw ex;
+        }
+    }
+
+    private static String cloudFailureStatus(IOException ex) {
+        String message = safeMessage(ex);
+        if (message.startsWith("雲端連線失敗（")) {
+            return message.contains("404") || message.contains("401") || message.contains("403") ? "disconnected" : "error";
+        }
+        if (message.contains("回覆格式") || message.contains("回覆超過大小")) return "error";
+        return "disconnected";
     }
 
     int queuedCount() {
@@ -109,7 +212,7 @@ final class PunchBridge {
         params.put("name", name);
         params.put("v", ver);
         try {
-            JSONObject remote = api.get(config, "list", params);
+            JSONObject remote = cloudGet(config, "list", params);
             if (remote.optBoolean("ok")) {
                 JSONObject data = remote.optJSONObject("data");
                 if (data == null) data = new JSONObject(remote.toString());
@@ -123,7 +226,7 @@ final class PunchBridge {
         } catch (Exception ex) {
             JSONObject cache = store.loadListCache(point);
             JSONObject cached = cache == null ? null : cache.optJSONObject("data");
-            if (cached == null) return error(safeMessage(ex));
+            if (cached == null) return addUiMetadata(error(safeMessage(ex)));
             JSONObject result = ok();
             result.put("data", cached);
             result.put("cached", true);
@@ -140,7 +243,7 @@ final class PunchBridge {
         if (number.length() > 1200 || number.contains("\n") || number.contains("\r")) return error("查詢資料格式不正確。" );
         Map<String, String> params = new LinkedHashMap<>();
         params.put("no", number); // Keep @m| and @x| protocol markers unchanged.
-        JSONObject remote = api.get(config, "day", params);
+        JSONObject remote = cloudGet(config, "day", params);
         if (!remote.optBoolean("ok")) return addUiMetadata(remote);
         JSONObject result = ok();
         JSONObject data = remote.optJSONObject("data");
@@ -153,7 +256,7 @@ final class PunchBridge {
         if (config == null) return error("尚未設定雲端連線，請先掃描門市設定碼。" );
         JSONObject record = sanitizeRecord(rawRecord);
         try {
-            JSONObject remote = api.postPunch(config, record);
+            JSONObject remote = cloudPostPunch(config, record);
             if (!remote.optBoolean("ok")) return addUiMetadata(remote);
             JSONObject result = ok();
             JSONObject data = remote.optJSONObject("data");
@@ -176,15 +279,19 @@ final class PunchBridge {
             }
             JSONObject queued = error("目前連不上雲端，打卡紀錄已先存於這台裝置。" );
             queued.put("queued", true);
-            return queued;
+            return addUiMetadata(queued);
         }
     }
 
     private JSONObject checkUi(String running) throws Exception {
+        return checkUi(running, false);
+    }
+
+    private JSONObject checkUi(String running, boolean forceCloudCheck) throws Exception {
         PunchConfig config = store.loadConfig();
-        if (config == null) return error("尚未設定雲端連線。" );
+        if (config == null) { setCloudStatus("unconfigured"); return addUiMetadata(error("尚未設定雲端連線。" )); }
         String best = currentUiVersion();
-        if (!cloudCode.isEmpty() && UiVersion.isNewer(cloudVersion, running)) {
+        if (!forceCloudCheck && !cloudCode.isEmpty() && UiVersion.isNewer(cloudVersion, running)) {
             JSONObject ready = ok();
             ready.put("reload", true);
             ready.put("version", cloudVersion);
@@ -193,8 +300,8 @@ final class PunchBridge {
         }
         Map<String, String> params = new LinkedHashMap<>();
         params.put("have", running);
-        JSONObject remote = api.get(config, "ui", params);
-        if (!remote.optBoolean("ok")) return error(remote.optString("error", "打卡畫面更新查詢失敗。" ));
+        JSONObject remote = cloudGet(config, "ui", params);
+        if (!remote.optBoolean("ok")) return addUiMetadata(error(remote.optString("error", "打卡畫面更新查詢失敗。" )));
         String version = remote.optString("version", "");
         String code = remote.optString("code", "");
         if (code.isEmpty() || !UiVersion.isNewer(version, running) || !UiVersion.isNewer(version, best)) {
@@ -249,7 +356,7 @@ final class PunchBridge {
     private JSONObject queueInfo() throws JSONException {
         JSONObject result = ok();
         result.put("count", store.loadQueue().length());
-        return result;
+        return addUiMetadata(result);
     }
 
     private JSONObject flushQueue() throws Exception {
@@ -278,7 +385,7 @@ final class PunchBridge {
             String note = retry.optString("note", "");
             retry.put("note", note.isEmpty() ? "補送（原本送出失敗）" : note + "；補送（原本送出失敗）");
             try {
-                JSONObject result = api.postPunch(config, retry);
+                JSONObject result = cloudPostPunch(config, retry);
                 if (result.optBoolean("ok")) {
                     sent++;
                     sentIds.add(item.optString("id", ""));
@@ -314,6 +421,18 @@ final class PunchBridge {
         if (result == null) result = ok();
         result.put("uiVersion", currentUiVersion());
         result.put("uiSource", cloudCode.isEmpty() ? "內建" : "雲端");
+        result.put("pointStatus", pointStatus);
+        result.put("cloudStatus", store.loadConfig() == null ? "unconfigured" : cloudStatus);
+        result.put("cloudCheckedAt", cloudCheckedAt);
+        result.put("queueCount", queuedCount());
+        return result;
+    }
+
+    JSONObject statusSnapshot() throws JSONException {
+        JSONObject result = new JSONObject();
+        result.put("pointStatus", pointStatus);
+        result.put("cloudStatus", store.loadConfig() == null ? "unconfigured" : cloudStatus);
+        result.put("queueCount", queuedCount());
         return result;
     }
 
@@ -403,8 +522,8 @@ final class PunchBridge {
         return json;
     }
 
-    private static JSONObject response(JSONObject data) throws JSONException {
-        return data == null ? error("沒有回傳資料。" ) : data;
+    private JSONObject response(JSONObject data) throws JSONException {
+        return addUiMetadata(data == null ? error("沒有回傳資料。" ) : data);
     }
 
     private static JSONObject safeErrorResponse(String message) {

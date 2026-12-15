@@ -78,7 +78,7 @@ public final class MainActivity extends Activity {
 
     private final Runnable periodicUiCheck = new Runnable() {
         @Override public void run() {
-            if (punchBridge != null) workers.execute(punchBridge::probeUi);
+            probeCloudStatus();
             mainHandler.postDelayed(this, THIRTY_MINUTES_MS);
         }
     };
@@ -143,8 +143,21 @@ public final class MainActivity extends Activity {
 
             @Override public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
-                if (isPointUri(Uri.parse(url))) injectPunchUi();
-                setStatus(isPointUri(Uri.parse(url)) ? "Point" : "登入中");
+                if (isPointUri(Uri.parse(url))) {
+                    punchBridge.setPointStatus("checking");
+                    injectPunchUi();
+                } else {
+                    punchBridge.setPointStatus("checking");
+                    setStatus("Point：登入中");
+                }
+            }
+
+            @Override public void onReceivedError(WebView view, WebResourceRequest request, android.webkit.WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (request != null && request.isForMainFrame()) {
+                    punchBridge.setPointStatus("offline");
+                    refreshStatusText();
+                }
             }
 
             @Override public void onReceivedSslError(WebView view, SslErrorHandler handler, android.net.http.SslError error) {
@@ -171,6 +184,9 @@ public final class MainActivity extends Activity {
         statusText.setTextColor(Color.WHITE);
         statusText.setTextSize(10);
         statusText.setPadding(dp(7), dp(3), dp(7), dp(3));
+        statusText.setSingleLine(true);
+        statusText.setMaxWidth(dp(260));
+        statusText.setEllipsize(android.text.TextUtils.TruncateAt.END);
         statusText.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xAA17212B));
         statusText.setBackgroundColor(0xAA17212B);
         FrameLayout.LayoutParams statusParams = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
@@ -223,6 +239,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             mainHandler.post(() -> {
+                refreshStatusText();
                 if (webView != null && isPointUri(Uri.parse(webView.getUrl() == null ? "about:blank" : webView.getUrl()))) {
                     try { replyProxy.postMessage(response); } catch (RuntimeException ignored) { }
                 }
@@ -240,7 +257,7 @@ public final class MainActivity extends Activity {
                 String script = bridgeScript
                         .replace("__EMBEDDED_UI_VERSION__", version)
                         .replace("__PDA_AUTO_OPEN__", configuredAutoOpen);
-                webView.evaluateJavascript(script, null);
+                webView.evaluateJavascript(script, ignoredResult -> refreshStatusText());
             }
         });
     }
@@ -292,10 +309,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showSettingsMenu() {
-        int queued = punchBridge.queuedCount();
         PunchConfig config = secureStore.loadConfig();
-        String summary = config == null ? "尚未設定雲端連線。" : "已設定門市打卡。";
-        summary += "\n待補送紀錄：" + queued + " 筆";
+        String summary = punchBridge.statusDetails() + "\n門市設定：" + (config == null ? "尚未設定" : "已保存");
         String[] options = config == null
                 ? new String[]{"掃描門市設定碼", "補送離線紀錄", "重新載入 Point", "關於與版本"}
                 : new String[]{"掃描／更新設定碼", "補送離線紀錄", "清除門市設定", "重新載入 Point", "關於與版本"};
@@ -337,7 +352,7 @@ public final class MainActivity extends Activity {
                 PunchConfig config = PunchConfig.fromQr(result.getContents());
                 secureStore.clearLastStoreAndCaches();
                 secureStore.saveConfig(config);
-                workers.execute(punchBridge::probeUi);
+                probeCloudStatus();
                 showToast("門市設定已安全保存，正在重新整理 Point。" );
                 reloadPoint();
             } catch (Exception ex) {
@@ -366,8 +381,7 @@ public final class MainActivity extends Activity {
 
     private void updateQueueStatus(JSONObject result) {
         if (statusText == null || result == null) return;
-        int remaining = result.optInt("remaining", punchBridge.queuedCount());
-        setStatus(remaining == 0 ? "Point" : "待補送 " + remaining);
+        refreshStatusText();
     }
 
     private void confirmClearConfig() {
@@ -382,11 +396,14 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("清除", (dialog, which) -> {
                     secureStore.clearConfig();
                     secureStore.clearLastStoreAndCaches();
+                    probeCloudStatus();
                     showToast("門市設定已從這台裝置清除。" );
                 }).show();
     }
 
     private void reloadPoint() {
+        punchBridge.setPointStatus("checking");
+        refreshStatusText();
         if (webView != null) webView.loadUrl(POINT_URL);
     }
 
@@ -410,6 +427,24 @@ public final class MainActivity extends Activity {
 
     private void setStatus(String text) {
         if (statusText != null) statusText.setText(text);
+    }
+
+    private void probeCloudStatus() {
+        if (punchBridge == null) return;
+        workers.execute(() -> {
+            punchBridge.probeUi();
+            mainHandler.post(this::refreshStatusText);
+        });
+    }
+
+    private void refreshStatusText() {
+        if (punchBridge == null) return;
+        setStatus(punchBridge.statusLine());
+        if (webView == null) return;
+        try {
+            String snapshot = punchBridge.statusSnapshot().toString();
+            webView.evaluateJavascript("if(window.__storePunchStatus)window.__storePunchStatus(" + snapshot + ");", null);
+        } catch (JSONException ignored) { }
     }
 
     private static JSONObject localMessage(String type) {
@@ -454,7 +489,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         if (webView != null) webView.onResume();
         if (punchBridge != null) {
-            workers.execute(punchBridge::probeUi);
+            probeCloudStatus();
             if (punchBridge.queuedCount() > 0) flushQueueNow(false);
         }
     }

@@ -12,15 +12,16 @@
 
 ## 目前版本內容
 
-- 共用打卡畫面為 `shared/ui.html` 1.10.2，執行於登入中的 SPX Point WebView。
+- 共用打卡畫面為 `shared/ui.html` 1.10.3，執行於登入中的 SPX Point WebView。
 - 原生橋接只允許門市名單、每日紀錄、畫面更新、連線檢查及打卡；不讀取或複製 Point Cookie。
+- PDA 分開顯示 Point 登入狀態、雲端 Apps Script 連線狀態與待補送筆數；待補送為 0 只代表沒有排隊紀錄，不代表雲端已連線。
 - 雲端畫面版本經標頭、版本與程式入口檢查；新畫面載入失敗時退回 APK 內建版。
 - 門市名單可加密暫存；打卡失敗時加密排入最多 500 筆的待送佇列，恢復連線後補送。
 - QR 設定中的 Web App 金鑰、站點與正式 To Pack 會先驗證；敏感設定以 Android Keystore 加密保存。
 
 ## 建置與發布
 
-GitHub Actions 的 **Build APK** 手動流程會建置、驗證簽章，並發布 `pda-punch.apk` 與 `SHA256SUMS.txt`。預設 APK 版本為 `1.1.0`；APK 版本與打卡 UI 版本各自管理。
+GitHub Actions 的 **Build APK** 手動流程會建置、驗證簽章，並發布 `pda-punch.apk` 與 `SHA256SUMS.txt`。下一版 APK 預設為 `1.1.2`；APK 版本與打卡 UI 版本各自管理。
 
 正式簽章需要在 **Settings → Secrets and variables → Actions** 設定：
 

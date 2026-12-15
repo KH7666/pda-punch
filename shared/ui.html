@@ -1,4 +1,4 @@
-// punch-ui 1.10.2
+// punch-ui 1.10.3
 // 門市上下班打卡 — 在 SPX Point 頁面上的打卡畫面
 // 流程：九宮格輸入工號 → 確認 → 直接呼叫 Point API 建立打卡 TO（跟手動「列印物流箱單」送出的內容完全一樣）→ 成功畫面
 // 打卡後從 Google Sheet 的打卡紀錄算出當天的上班／下班時間和總工時（跨門市也配得起來）。
@@ -17,6 +17,11 @@ var __punchUiMain = function (HOST) {
     view: 'closed',      // closed | pad | confirm | working | done
     store: null,         // {point, name}
     loggedOut: false,
+    pointStatus: 'checking',
+    cloudStatus: 'unknown',
+    queueCount: 0,
+    cloudStatusAvailable: false,
+    queueStatusAvailable: false,
     list: null,          // Web App 回傳
     listNote: '',
     query: '',
@@ -74,9 +79,37 @@ var __punchUiMain = function (HOST) {
     }
     return { segs: segs, total: total, open: list.length % 2 === 1, count: list.length };
   }
+  function applyConnectionStatus(r) {
+    if (!r) return;
+    var changed = false;
+    if (r.pointStatus && state.pointStatus !== r.pointStatus) { state.pointStatus = r.pointStatus; changed = true; }
+    if (r.cloudStatus) {
+      if (!state.cloudStatusAvailable || state.cloudStatus !== r.cloudStatus) changed = true;
+      state.cloudStatus = r.cloudStatus;
+      state.cloudStatusAvailable = true;
+    }
+    if (typeof r.queueCount === 'number') {
+      if (!state.queueStatusAvailable || state.queueCount !== r.queueCount) changed = true;
+      state.queueCount = r.queueCount;
+      state.queueStatusAvailable = true;
+    }
+    if (changed && state.view !== 'closed') render();
+  }
   function send(msg) {
     var none = { ok: false, error: '擴充功能沒有回應' };
-    return HOST.send(msg).then(function (r) { return r || none; }, function () { return none; });
+    return HOST.send(msg).then(function (r) { r = r || none; applyConnectionStatus(r); return r; }, function () { return none; });
+  }
+  function setPointStatus(status) {
+    if (state.pointStatus === status) return;
+    state.pointStatus = status;
+    if (state.view !== 'closed') render();
+    if (HOST.isPda) send({ type: 'punchPointStatus', status: status });
+  }
+  function pointStatusLabel() {
+    return ({ connected: '已登入', loggedOut: '未登入', offline: '網路無法確認', storeMissing: '未選門市', error: '狀態異常', checking: '確認中' })[state.pointStatus] || '未確認';
+  }
+  function cloudStatusLabel() {
+    return ({ connected: '已連線', disconnected: '未連接', error: '回應異常', checking: '檢查中', unconfigured: '未設定' })[state.cloudStatus] || '未確認';
   }
   function sha256Hex(s) {
     return crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)).then(function (buf) {
@@ -122,11 +155,13 @@ var __punchUiMain = function (HOST) {
     var res;
     try {
       res = await fetch(API + path, Object.assign({ credentials: 'include' }, opt || {}));
-    } catch (e) { var err = new Error('連不上 Point（網路問題）'); err.network = true; throw err; }
-    if (res.status === 401 || res.status === 403) throw new LoggedOut();
+    } catch (e) { setPointStatus('offline'); var err = new Error('連不上 Point（網路問題）'); err.network = true; throw err; }
+    if (res.status === 401 || res.status === 403) { setPointStatus('loggedOut'); throw new LoggedOut(); }
+    if (!res.ok) { setPointStatus('error'); throw new Error('Point 回應異常（HTTP ' + res.status + '）'); }
     var j = null;
-    try { j = await res.json(); } catch (e) { throw new Error('Point 回應異常（HTTP ' + res.status + '）'); }
-    if (j && (j.retcode === 401 || /spx_cid|spx_sp_cid|login/i.test(String(j.message || '')) && j.retcode !== 0)) throw new LoggedOut();
+    try { j = await res.json(); } catch (e) { setPointStatus('error'); throw new Error('Point 回應異常（HTTP ' + res.status + '）'); }
+    if (j && (j.retcode === 401 || /spx_cid|spx_sp_cid|login/i.test(String(j.message || '')) && j.retcode !== 0)) { setPointStatus('loggedOut'); throw new LoggedOut(); }
+    setPointStatus('connected');
     return { j: j, res: res };
   }
 
@@ -134,12 +169,20 @@ var __punchUiMain = function (HOST) {
     try {
       var r = await sp('/current_user?ignore_point_list_flag=true');
       var d = (r.j && r.j.data) || {};
-      if (r.j.retcode !== 0 || !d.current_point_id) throw new LoggedOut();
+      if (r.j.retcode !== 0) throw new Error('Point 暫時無法讀取目前門市。');
+      if (!d.current_point_id) {
+        state.loggedOut = false;
+        setPointStatus('storeMissing');
+        state.store = (await HOST.storeGet()) || null;
+        return;
+      }
       state.loggedOut = false;
+      setPointStatus('connected');
       state.store = { point: d.current_point_id, name: d.current_point_name || '' };
       try { Promise.resolve(HOST.storeSet(state.store)).catch(function () {}); } catch (e) {}
     } catch (e) {
-      state.loggedOut = true;
+      state.loggedOut = !!(e && e.loggedOut);
+      setPointStatus(e && e.loggedOut ? 'loggedOut' : e && e.network ? 'offline' : 'error');
       if (!state.store) {
         state.store = (await HOST.storeGet()) || null;
       }
@@ -441,8 +484,13 @@ var __punchUiMain = function (HOST) {
 
   function header() {
     var s = state.store;
+    var pointClass = state.pointStatus === 'connected' ? 'good' : /^(loggedOut|offline|storeMissing|error)$/.test(state.pointStatus) ? 'bad' : '';
+    var cloudClass = state.cloudStatus === 'connected' ? 'good' : /^(disconnected|error)$/.test(state.cloudStatus) ? 'bad' : '';
+    var statuses = '<div class="hd-state"><span class="hd-chip ' + pointClass + '">Point ' + esc(pointStatusLabel()) + '</span>' +
+      (state.cloudStatusAvailable ? '<span class="hd-chip ' + cloudClass + '">雲端 ' + esc(cloudStatusLabel()) + '</span>' : '') +
+      (state.queueStatusAvailable ? '<span class="hd-chip">待補送 ' + state.queueCount + ' 筆</span>' : '') + '</div>';
     return '<div class="hd"><div><div class="hd-t">🕒 上下班打卡</div><div class="hd-s">' +
-      esc(s ? s.name : '（門市未知）') + (state.loggedOut ? '　<span class="tag warn">Point 已登出・備援模式</span>' : '') + '</div></div>' +
+      esc(s ? s.name : '（門市未知）') + (state.loggedOut ? '　<span class="tag warn">Point 已登出・備援模式</span>' : '') + '</div>' + statuses + '</div>' +
       '<div class="hd-r"><div class="clock" data-clock></div><button class="x" id="x" title="關閉">✕</button></div></div>';
   }
 
@@ -1169,6 +1217,7 @@ var __punchUiMain = function (HOST) {
   document.addEventListener('keydown', onKey, true);
 
   HOST.onOpen(function () { open(); });
+  window.__storePunchStatus = function (snapshot) { applyConnectionStatus(snapshot); };
 
   send({ type: 'punchGetCfg' }).then(function (r) {
     if (dead) return;
@@ -1249,6 +1298,7 @@ var __punchUiMain = function (HOST) {
       '.bd.pad .q{margin:8px 0 10px;font-size:18px;padding:10px 14px}',
       '.hd{background:linear-gradient(135deg,#ee4d2d,#ff7337);color:#fff;padding:16px 22px;display:flex;justify-content:space-between;align-items:center;gap:12px}',
       '.hd-t{font-size:24px;font-weight:800}.hd-s{font-size:20px;font-weight:800;margin-top:2px}',
+      '.hd-state{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}.hd-chip{display:inline-block;background:rgba(120,53,15,.25);border:1px solid rgba(255,255,255,.34);border-radius:999px;padding:2px 8px;font-size:12px;font-weight:700;white-space:nowrap}.hd-chip.good{background:rgba(21,128,61,.38)}.hd-chip.bad{background:rgba(127,29,29,.4)}',
       '.hd-r{display:flex;align-items:center;gap:14px}.clock{font-size:26px;font-weight:800;font-variant-numeric:tabular-nums}',
       '.x{background:rgba(255,255,255,.22);border:0;color:#fff;width:42px;height:42px;border-radius:50%;font-size:20px;cursor:pointer}',
       '.bd{padding:18px 22px 24px;overflow:auto}.bd.center{text-align:center;padding:30px 26px 32px}',

@@ -8,6 +8,12 @@ Point Chrome 擴充與 Android PDA App 是兩個入口，共用 `shared/ui.html`
 
 舊版 `PDA1|...` 是另一套獨立 PDA API，不能給新版 App 掃描。部署整合版前，先將 PDA 更新到新版 APK；舊版 PDA 打卡 API 移除後，舊 APK 將無法打卡。既有 `PDA*` 分頁保留作歷史資料，不再作為新打卡資料來源。
 
+## 狀態與登入
+
+- Point 登入狀態由 WebView 內目前的 Point API 請求判斷；Point Cookie 留在 WebView 管理，App 不讀取或另存 Cookie。
+- 雲端狀態由 PDA 對已設定的 Apps Script 網頁應用程式發出 `ui` 查詢確認，畫面顯示「已連線」、「未連接」或「回應異常」。Point 登入成功不代表 Apps Script 雲端也連線成功。
+- 待補送筆數獨立顯示；0 筆只代表目前沒有離線打卡排隊，不能當作雲端連線證明。
+
 ## 部署設定
 
 使用 `unified-deploy/appsscript.json` 的 Web App 設定：以部署者身分執行，並允許未登入存取。此設定已獲使用者同意；上傳後仍須在 Apps Script「部署 → 管理部署作業」編輯網頁應用程式部署，選擇新版並部署，才會套用。部署完成後產生新版 PDA 設定碼並掃描。

@@ -15,7 +15,7 @@
     },
     uiVersion: '__EMBEDDED_UI_VERSION__',
     uiSource: '內建',
-    autoOpen: false,
+    autoOpen: __PDA_AUTO_OPEN__,
     send: send,
     storeGet: storeGet,
     storeSet: storeSet,

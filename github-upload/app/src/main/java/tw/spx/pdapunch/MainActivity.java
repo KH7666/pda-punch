@@ -236,7 +236,11 @@ public final class MainActivity extends Activity {
         webView.evaluateJavascript(ui, ignored -> {
             if (webView != null && isPointUri(Uri.parse(webView.getUrl() == null ? "about:blank" : webView.getUrl()))) {
                 String version = embeddedUi.split("\\r?\\n", 2)[0].replace("// punch-ui ", "");
-                webView.evaluateJavascript(bridgeScript.replace("__EMBEDDED_UI_VERSION__", version), null);
+                String configuredAutoOpen = Boolean.toString(secureStore.loadConfig() != null);
+                String script = bridgeScript
+                        .replace("__EMBEDDED_UI_VERSION__", version)
+                        .replace("__PDA_AUTO_OPEN__", configuredAutoOpen);
+                webView.evaluateJavascript(script, null);
             }
         });
     }
